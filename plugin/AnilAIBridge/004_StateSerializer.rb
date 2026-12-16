@@ -1,0 +1,218 @@
+#===============================================================================
+# Anil AI Bridge - Game State & Map Grid Serializer
+#===============================================================================
+
+module AnilAIBridge
+  DIR_NAMES = {
+    2 => "down",
+    4 => "left",
+    6 => "right",
+    8 => "up"
+  }.freeze
+
+  RELEVANT_TERRAINS = [
+    :Ledge, :Grass, :TallGrass, :Water, :StillWater, :DeepWater,
+    :Waterfall, :Ice, :Sand, :Bridge, :Rock
+  ].freeze
+
+  def self.detect_mode
+    return "choice" if @active_choices
+    return "dialogue" if @active_message
+    scene_name = $scene ? $scene.class.name : ""
+    return "battle" if ($game_temp&.in_battle) || scene_name.include?("Battle")
+    return "title" if scene_name.include?("Title") || scene_name.include?("Load")
+    return "overworld" if defined?(Scene_Map) && $scene.is_a?(Scene_Map)
+    return "menu" if !scene_name.empty?
+    "unknown"
+  end
+
+  def self.serialize_party
+    return [] unless $player && $player.respond_to?(:party) && $player.party
+    $player.party.each_with_index.map do |pkmn, idx|
+      next nil if pkmn.nil?
+      moves = (pkmn.moves || []).map do |mv|
+        next nil if mv.nil?
+        {
+          "id"       => mv.id.to_s,
+          "name"     => (mv.name rescue mv.id.to_s),
+          "pp"       => mv.pp.to_i,
+          "total_pp" => mv.total_pp.to_i
+        }
+      end.compact
+      {
+        "slot"     => idx,
+        "name"     => pkmn.name.to_s,
+        "species"  => pkmn.species.to_s,
+        "level"    => pkmn.level.to_i,
+        "hp"       => pkmn.hp.to_i,
+        "total_hp" => pkmn.totalhp.to_i,
+        "status"   => pkmn.status.to_s,
+        "fainted"  => (pkmn.fainted? rescue (pkmn.hp.to_i <= 0)),
+        "moves"    => moves
+      }
+    end.compact
+  end
+
+  def self.extract_event_summary(ev)
+    is_warp = false
+    target_map_id = nil
+    list = ev.respond_to?(:list) ? ev.list : nil
+    if list.is_a?(Array)
+      list.each do |cmd|
+        if cmd.code == 201
+          is_warp = true
+          if cmd.parameters && cmd.parameters[0] == 0
+            target_map_id = cmd.parameters[1].to_i
+          end
+          break
+        elsif cmd.code == 355 && cmd.parameters && cmd.parameters[0].to_s =~ /transfer|pbFadeOutIn/i
+          is_warp = true
+        end
+      end
+    end
+    {
+      "id"            => ev.id.to_i,
+      "name"          => ev.name.to_s,
+      "x"             => ev.x.to_i,
+      "y"             => ev.y.to_i,
+      "direction"     => ev.direction.to_i,
+      "trigger"       => (ev.trigger.to_i rescue 0),
+      "through"       => (!!ev.through rescue false),
+      "is_warp"       => is_warp,
+      "target_map_id" => target_map_id
+    }
+  end
+
+  def self.serialize_nearby_events(max_dist = 12)
+    return [] unless $game_map && $game_player && $game_map.events
+    px = $game_player.x.to_i
+    py = $game_player.y.to_i
+    results = []
+    $game_map.events.each_value do |ev|
+      next if ev.nil?
+      erased = ev.respond_to?(:erased?) ? ev.erased? : ev.instance_variable_get(:@erased)
+      next if erased
+      dist = (ev.x.to_i - px).abs + (ev.y.to_i - py).abs
+      next if dist > max_dist
+      results << extract_event_summary(ev)
+    end
+    results.sort_by { |e| (e["x"] - px).abs + (e["y"] - py).abs }
+  end
+
+  def self.serialize_player
+    return nil unless $game_player && $game_map
+    dir = $game_player.direction.to_i
+    lvl_cap = nil
+    if defined?(LevelCapsEX) && LevelCapsEX.respond_to?(:level_cap)
+      lvl_cap = (LevelCapsEX.level_cap rescue nil)
+    end
+    {
+      "map_id"    => $game_map.map_id.to_i,
+      "map_name"  => ($game_map.name.to_s rescue ""),
+      "x"         => $game_player.x.to_i,
+      "y"         => $game_player.y.to_i,
+      "direction" => dir,
+      "dir_name"  => DIR_NAMES[dir] || "down",
+      "moving"    => (!!$game_player.moving? rescue false),
+      "money"     => ($player ? $player.money.to_i : 0),
+      "badges"    => ($player && $player.respond_to?(:badge_count) ? $player.badge_count.to_i : 0),
+      "level_cap" => lvl_cap,
+      "in_event"  => (!!($game_system&.map_interpreter&.running?) rescue false)
+    }
+  end
+
+  def self.serialize_state
+    mode = detect_mode
+    scene_name = $scene ? $scene.class.name : nil
+    battle_info = nil
+    if mode == "battle"
+      battle_info = {
+        "in_battle" => true,
+        "scene"     => scene_name
+      }
+    end
+    {
+      "bridge_version" => VERSION,
+      "frame"          => (Graphics.respond_to?(:frame_count) ? Graphics.frame_count.to_i : 0),
+      "scene"          => scene_name,
+      "mode"           => mode,
+      "player"         => serialize_player,
+      "party"          => serialize_party,
+      "dialogue"       => {
+        "active"  => !@active_message.nil?,
+        "text"    => @active_message,
+        "choices" => @active_choices,
+        "recent"  => @recent_messages.last(5)
+      },
+      "nearby_events"  => serialize_nearby_events(12),
+      "battle"         => battle_info
+    }
+  end
+
+  def self.serialize_map_grid(radius = 15)
+    return nil unless $game_map && $game_player
+    r = radius.to_i
+    r = 1 if r < 1
+    r = 25 if r > 25
+
+    px = $game_player.x.to_i
+    py = $game_player.y.to_i
+    map_w = $game_map.width.to_i
+    map_h = $game_map.height.to_i
+    return nil if map_w <= 0 || map_h <= 0
+
+    min_x = [0, px - r].max
+    max_x = [map_w - 1, px + r].min
+    min_y = [0, py - r].max
+    max_y = [map_h - 1, py + r].min
+
+    rows = []
+    terrains = []
+    (min_y..max_y).each do |ty|
+      row_masks = []
+      row_terrains = []
+      (min_x..max_x).each do |tx|
+        mask = 0
+        mask |= 1 if ($game_player.passable?(tx, ty, 8) rescue false) # UP
+        mask |= 2 if ($game_player.passable?(tx, ty, 2) rescue false) # DOWN
+        mask |= 4 if ($game_player.passable?(tx, ty, 4) rescue false) # LEFT
+        mask |= 8 if ($game_player.passable?(tx, ty, 6) rescue false) # RIGHT
+        row_masks << mask
+
+        t_id = ($game_map.terrain_tag(tx, ty).id rescue nil)
+        row_terrains << (RELEVANT_TERRAINS.include?(t_id) ? t_id.to_s : nil)
+      end
+      rows << row_masks
+      terrains << row_terrains
+    end
+
+    events = []
+    if $game_map.events
+      $game_map.events.each_value do |ev|
+        next if ev.nil?
+        erased = ev.respond_to?(:erased?) ? ev.erased? : ev.instance_variable_get(:@erased)
+        next if erased
+        ex = ev.x.to_i
+        ey = ev.y.to_i
+        next if ex < min_x || ex > max_x || ey < min_y || ey > max_y
+        events << extract_event_summary(ev)
+      end
+    end
+
+    {
+      "map_id"   => $game_map.map_id.to_i,
+      "map_name" => ($game_map.name.to_s rescue ""),
+      "width"    => map_w,
+      "height"   => map_h,
+      "origin_x" => min_x,
+      "origin_y" => min_y,
+      "grid_w"   => (max_x - min_x + 1),
+      "grid_h"   => (max_y - min_y + 1),
+      "player_x" => px,
+      "player_y" => py,
+      "passable" => rows,
+      "terrain"  => terrains,
+      "events"   => events
+    }
+  end
+end

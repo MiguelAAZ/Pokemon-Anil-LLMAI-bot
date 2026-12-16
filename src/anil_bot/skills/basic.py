@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import time
+
+from anil_bot.bridge_client import BridgeClient
+from anil_bot.models import DirectionName, GameState, SkillResult
+from anil_bot.pathfinding import find_path, find_path_adjacent, solid_event_tiles
+
+DIR_TO_NAME: dict[str, str] = {
+    "UP": "up",
+    "DOWN": "down",
+    "LEFT": "left",
+    "RIGHT": "right",
+}
+
+DIR_DELTA: dict[str, tuple[int, int]] = {
+    "UP": (0, -1),
+    "DOWN": (0, 1),
+    "LEFT": (-1, 0),
+    "RIGHT": (1, 0),
+}
+
+
+class BasicSkills:
+    """Mineflayer-style basic movement & interaction primitives over BridgeClient."""
+
+    def __init__(self, client: BridgeClient, poll_interval: float = 0.04) -> None:
+        self.client = client
+        self.poll_interval = poll_interval
+
+    def get_state(self) -> GameState:
+        return self.client.get_state()
+
+    def press_button(self, button: str, frames: int = 4) -> SkillResult:
+        self.client.press_button(button, frames=frames)
+        time.sleep(min(0.25, self.poll_interval * max(1, frames)))
+        state = self.client.get_state()
+        return SkillResult(success=True, reason="pressed", state=state, data={"button": button, "frames": frames})
+
+    def _wait_until_settled(self, timeout: float = 1.0) -> GameState:
+        deadline = time.monotonic() + timeout
+        state = self.client.get_state()
+        while time.monotonic() < deadline:
+            if state.mode != "overworld" or state.player is None or not state.player.moving:
+                return state
+            time.sleep(self.poll_interval)
+            state = self.client.get_state()
+        return state
+
+    def turn(self, direction: DirectionName) -> SkillResult:
+        state = self.client.get_state()
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_turn_in_mode_{state.mode}",
+                state=state,
+            )
+        target_name = DIR_TO_NAME[direction]
+        if state.player.dir_name == target_name:
+            return SkillResult(success=True, reason="already_facing", state=state)
+
+        self.client.press_button(direction, frames=2)
+        time.sleep(self.poll_interval * 3)
+        after = self.client.get_state()
+        return SkillResult(
+            success=True,
+            reason="turned",
+            state=after,
+            data={"direction": direction},
+        )
+
+    def step(self, direction: DirectionName, wait_timeout: float = 1.2) -> SkillResult:
+        state = self._wait_until_settled(timeout=0.5)
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_step_in_mode_{state.mode}",
+                state=state,
+            )
+
+        start_map = state.player.map_id
+        start_pos = (state.player.x, state.player.y)
+
+        self.client.press_button(direction, frames=8)
+        deadline = time.monotonic() + wait_timeout
+        moved = False
+
+        while time.monotonic() < deadline:
+            time.sleep(self.poll_interval)
+            cur = self.client.get_state()
+            if cur.mode != "overworld" or cur.player is None:
+                return SkillResult(
+                    success=moved,
+                    reason=f"interrupted_by_{cur.mode}",
+                    steps_taken=1 if moved else 0,
+                    state=cur,
+                )
+            if cur.player.map_id != start_map:
+                return SkillResult(
+                    success=True,
+                    reason="map_changed",
+                    steps_taken=1,
+                    state=cur,
+                )
+            cur_pos = (cur.player.x, cur.player.y)
+            if cur_pos != start_pos:
+                moved = True
+                if not cur.player.moving:
+                    return SkillResult(
+                        success=True,
+                        reason="stepped",
+                        steps_taken=1,
+                        state=cur,
+                    )
+
+        final_state = self.client.get_state()
+        if final_state.player and (final_state.player.x, final_state.player.y) != start_pos:
+            return SkillResult(success=True, reason="stepped", steps_taken=1, state=final_state)
+        return SkillResult(success=False, reason="blocked", steps_taken=0, state=final_state)
+
+    def walk_to(
+        self,
+        target_x: int,
+        target_y: int,
+        max_steps: int = 60,
+        radius: int = 18,
+    ) -> SkillResult:
+        state = self._wait_until_settled(timeout=0.5)
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_walk_in_mode_{state.mode}",
+                state=state,
+            )
+
+        start_map = state.player.map_id
+        steps_taken = 0
+        consecutive_blocked = 0
+
+        for _ in range(max_steps):
+            state = self.client.get_state()
+            if state.mode != "overworld" or state.player is None:
+                return SkillResult(
+                    success=False,
+                    reason=f"interrupted_by_{state.mode}",
+                    steps_taken=steps_taken,
+                    state=state,
+                )
+            if state.player.map_id != start_map:
+                return SkillResult(
+                    success=True,
+                    reason="map_changed",
+                    steps_taken=steps_taken,
+                    state=state,
+                )
+            cur_pos = (state.player.x, state.player.y)
+            if cur_pos == (target_x, target_y):
+                return SkillResult(
+                    success=True,
+                    reason="arrived",
+                    steps_taken=steps_taken,
+                    state=state,
+                )
+
+            grid = self.client.get_map_grid(radius=radius)
+            blocked = solid_event_tiles(grid)
+            blocked.discard((target_x, target_y))
+            path = find_path(grid, cur_pos, (target_x, target_y), blocked=blocked)
+            if not path:
+                return SkillResult(
+                    success=False,
+                    reason="no_path",
+                    steps_taken=steps_taken,
+                    state=state,
+                )
+
+            step_res = self.step(path[0])  # type: ignore[arg-type]
+            if step_res.reason == "map_changed":
+                return SkillResult(
+                    success=True,
+                    reason="map_changed",
+                    steps_taken=steps_taken + 1,
+                    state=step_res.state,
+                )
+            if step_res.reason.startswith("interrupted_by_"):
+                return SkillResult(
+                    success=False,
+                    reason=step_res.reason,
+                    steps_taken=steps_taken + step_res.steps_taken,
+                    state=step_res.state,
+                )
+            if step_res.success:
+                steps_taken += 1
+                consecutive_blocked = 0
+            else:
+                consecutive_blocked += 1
+                if consecutive_blocked >= 2:
+                    return SkillResult(
+                        success=False,
+                        reason="blocked",
+                        steps_taken=steps_taken,
+                        state=step_res.state,
+                    )
+
+        final_state = self.client.get_state()
+        arrived = (
+            final_state.player is not None
+            and (final_state.player.x, final_state.player.y) == (target_x, target_y)
+        )
+        return SkillResult(
+            success=arrived,
+            reason="arrived" if arrived else "max_steps_reached",
+            steps_taken=steps_taken,
+            state=final_state,
+        )
+
+    def interact_event(self, event_id: int, max_steps: int = 40) -> SkillResult:
+        state = self._wait_until_settled(timeout=0.5)
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_interact_in_mode_{state.mode}",
+                state=state,
+            )
+
+        grid = self.client.get_map_grid(radius=20)
+        target_ev = next((ev for ev in grid.events if ev.id == event_id), None)
+        if target_ev is None:
+            return SkillResult(
+                success=False,
+                reason="event_not_found",
+                state=state,
+                data={"event_id": event_id},
+            )
+
+        cur_pos = (state.player.x, state.player.y)
+        blocked = solid_event_tiles(grid, exclude_event_id=event_id)
+        adj_result = find_path_adjacent(
+            grid,
+            cur_pos,
+            (target_ev.x, target_ev.y),
+            blocked=blocked,
+        )
+        if adj_result is None:
+            return SkillResult(
+                success=False,
+                reason="event_unreachable",
+                state=state,
+                data={"event_id": event_id},
+            )
+
+        path, face_dir = adj_result
+        steps_taken = 0
+        if path:
+            dx, dy = DIR_DELTA[face_dir]
+            adj_x = target_ev.x - dx
+            adj_y = target_ev.y - dy
+            walk_res = self.walk_to(adj_x, adj_y, max_steps=max_steps)
+            steps_taken = walk_res.steps_taken
+            if not walk_res.success:
+                return SkillResult(
+                    success=False,
+                    reason=walk_res.reason,
+                    steps_taken=steps_taken,
+                    state=walk_res.state,
+                    data={"event_id": event_id},
+                )
+
+        self.turn(face_dir)  # type: ignore[arg-type]
+        self.client.press_button("USE", frames=4)
+        time.sleep(self.poll_interval * 5)
+        after = self.client.get_state()
+        return SkillResult(
+            success=True,
+            reason="interacted",
+            steps_taken=steps_taken,
+            state=after,
+            data={"event_id": event_id, "event_name": target_ev.name},
+        )
+
+    def advance_dialogue(self, max_presses: int = 30) -> SkillResult:
+        texts: list[str] = []
+        state = self.client.get_state()
+        if state.dialogue.text and state.dialogue.text not in texts:
+            texts.append(state.dialogue.text)
+
+        if state.mode == "choice":
+            return SkillResult(
+                success=True,
+                reason="reached_choice",
+                state=state,
+                data={
+                    "texts": texts,
+                    "choices": state.dialogue.choices.model_dump() if state.dialogue.choices else None,
+                },
+            )
+
+        if state.mode != "dialogue":
+            return SkillResult(
+                success=True,
+                reason="no_active_dialogue",
+                state=state,
+                data={"texts": texts},
+            )
+
+        presses = 0
+        while state.mode == "dialogue" and presses < max_presses:
+            self.client.press_button("USE", frames=4)
+            presses += 1
+            time.sleep(self.poll_interval * 4)
+            state = self.client.get_state()
+            if state.dialogue.text and state.dialogue.text not in texts:
+                texts.append(state.dialogue.text)
+
+        if state.mode == "choice":
+            reason = "reached_choice"
+            ok = True
+        elif state.mode != "dialogue":
+            reason = "dialogue_finished"
+            ok = True
+        else:
+            reason = "max_presses_reached"
+            ok = False
+
+        return SkillResult(
+            success=ok,
+            reason=reason,
+            steps_taken=presses,
+            state=state,
+            data={
+                "texts": texts,
+                "choices": state.dialogue.choices.model_dump() if state.dialogue.choices else None,
+            },
+        )
+
+    def select_choice(self, index: int) -> SkillResult:
+        state = self.client.get_state()
+        choices = state.dialogue.choices
+        if state.mode != "choice" or choices is None:
+            return SkillResult(
+                success=False,
+                reason=f"no_active_choice_in_mode_{state.mode}",
+                state=state,
+            )
+        if index < 0 or index >= len(choices.commands):
+            return SkillResult(
+                success=False,
+                reason="choice_index_out_of_range",
+                state=state,
+                data={"index": index, "commands": choices.commands},
+            )
+
+        delta = index - choices.default
+        nav_btn = "DOWN" if delta > 0 else "UP"
+        for _ in range(abs(delta)):
+            self.client.press_button(nav_btn, frames=2)
+            time.sleep(self.poll_interval * 3)
+
+        self.client.press_button("USE", frames=4)
+        time.sleep(self.poll_interval * 4)
+        after = self.client.get_state()
+        return SkillResult(
+            success=True,
+            reason="choice_selected",
+            steps_taken=abs(delta) + 1,
+            state=after,
+            data={"selected_index": index, "selected_label": choices.commands[index]},
+        )
