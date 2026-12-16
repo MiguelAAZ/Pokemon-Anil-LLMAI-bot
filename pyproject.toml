@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anil-ai-bot"
-version = "0.1.0"
-description = "Bridge TCP + servidor local Python + skills básicas y MCP para jugar Pokémon Añil v4.14 con IA"
+version = "0.2.0"
+description = "Bridge TCP + servidor local Python + combate + agente Gemini jerárquico para jugar Pokémon Añil v4.14"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,13 +18,14 @@ dependencies = [
 [project.optional-dependencies]
 mcp = ["mcp>=1.2.0"]
 guides = ["pypdf>=4.0.0"]
-ai = ["google-genai>=1.0.0"]
+ai = ["google-genai>=3.8.0"]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
 anil-server = "anil_bot.server:main"
 anil-mcp = "anil_bot.mcp_server:main"
 anil-extract-guides = "anil_bot.knowledge.guide_index:main"
+anil-agent = "anil_bot.agent.loop:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

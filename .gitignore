@@ -9,7 +9,8 @@ dist/
 build/
 .pytest_cache/
 
-# Extracted guide data & logs
+# Extracted guide data, agent state & logs
 knowledge/extracted/
+agent_state.json
 *.log
 .env

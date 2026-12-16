@@ -1,11 +1,30 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-
 DirectionName = Literal["UP", "DOWN", "LEFT", "RIGHT"]
+ButtonName = Literal[
+    "UP",
+    "DOWN",
+    "LEFT",
+    "RIGHT",
+    "USE",
+    "BACK",
+    "ACTION",
+    "SPECIAL",
+    "AUX1",
+    "AUX2",
+    "C",
+    "B",
+    "A",
+    "X",
+    "Y",
+    "Z",
+    "L",
+    "R",
+]
 
 
 class MoveSummary(BaseModel):
@@ -25,6 +44,58 @@ class PokemonSummary(BaseModel):
     status: str = "NONE"
     fainted: bool = False
     moves: list[MoveSummary] = Field(default_factory=list)
+
+
+class BagItemSummary(BaseModel):
+    id: str
+    name: str
+    pocket: int = 1
+    quantity: int = 1
+
+
+class BattleMoveSummary(BaseModel):
+    slot: int
+    id: str
+    name: str
+    type: str = "NORMAL"
+    category: str = "physical"
+    power: int = 0
+    accuracy: int = 100
+    pp: int = 0
+    total_pp: int = 0
+    effectiveness: float | None = None
+    stab: bool = False
+
+
+class BattlerSummary(BaseModel):
+    index: int
+    name: str
+    species: str
+    level: int
+    hp: int
+    total_hp: int
+    hp_pct: float = 100.0
+    types: list[str] = Field(default_factory=list)
+    status: str = "NONE"
+    fainted: bool = False
+    stages: dict[str, int] = Field(default_factory=dict)
+    ability: str = ""
+    item: str = ""
+    moves: list[BattleMoveSummary] = Field(default_factory=list)
+
+
+class BattleState(BaseModel):
+    in_battle: bool = True
+    phase: str = "animating"
+    scene: str | None = None
+    wild: bool = False
+    trainer: bool = False
+    turn_count: int = 0
+    active_idx: int = 0
+    can_cancel: bool = False
+    cursor_index: int = 0
+    player_active: list[BattlerSummary] = Field(default_factory=list)
+    opponent_active: list[BattlerSummary] = Field(default_factory=list)
 
 
 class ChoiceMenu(BaseModel):
@@ -67,15 +138,16 @@ class PlayerState(BaseModel):
 
 
 class GameState(BaseModel):
-    bridge_version: str = "0.1.0"
+    bridge_version: str = "0.2.0"
     frame: int = 0
     scene: str | None = None
     mode: str = "unknown"
     player: PlayerState | None = None
     party: list[PokemonSummary] = Field(default_factory=list)
+    bag: list[BagItemSummary] = Field(default_factory=list)
     dialogue: DialogueState = Field(default_factory=DialogueState)
     nearby_events: list[EventSummary] = Field(default_factory=list)
-    battle: dict[str, Any] | None = None
+    battle: BattleState | None = None
 
 
 class MapGrid(BaseModel):
@@ -99,11 +171,11 @@ class SkillResult(BaseModel):
     reason: str
     steps_taken: int = 0
     state: GameState | None = None
-    data: dict[str, Any] = Field(default_factory=dict)
+    data: dict[str, object] = Field(default_factory=dict)
 
 
 class PressRequest(BaseModel):
-    button: str
+    button: ButtonName = "USE"
     frames: int = Field(default=4, ge=1, le=120)
 
 
@@ -134,3 +206,15 @@ class AdvanceDialogueRequest(BaseModel):
 
 class SelectChoiceRequest(BaseModel):
     index: int = Field(ge=0)
+
+
+class BattleUseMoveRequest(BaseModel):
+    slot: int = Field(ge=0, le=3)
+
+
+class BattleSwitchRequest(BaseModel):
+    party_slot: int = Field(ge=0, le=5)
+
+
+class BattleWaitMenuRequest(BaseModel):
+    timeout: float = Field(default=8.0, gt=0.2, le=30.0)

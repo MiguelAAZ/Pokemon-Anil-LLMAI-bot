@@ -121,16 +121,51 @@ module AnilAIBridge
     }
   end
 
+  def self.serialize_bag_summary(max_items = 40)
+    return [] unless $bag && $bag.respond_to?(:pockets)
+    items = []
+    # Prioritize medicine (2), Poké Balls (4), items (1), key items (8), then remaining pockets
+    pockets = $bag.pockets
+    return [] unless pockets.is_a?(Array)
+    priority_order = [2, 4, 1, 8, 3, 5, 6, 7]
+    seen_pockets = {}
+    ordered_pockets = []
+    priority_order.each do |p|
+      next if p <= 0 || p >= pockets.length || seen_pockets[p]
+      seen_pockets[p] = true
+      ordered_pockets << p
+    end
+    (1...pockets.length).each do |p|
+      next if seen_pockets[p]
+      ordered_pockets << p
+    end
+    ordered_pockets.each do |pocket_idx|
+      pocket = pockets[pocket_idx]
+      next unless pocket.is_a?(Array)
+      pocket.each do |entry|
+        next unless entry.is_a?(Array) && entry.length >= 2
+        item_id = entry[0]
+        qty = entry[1].to_i
+        next if qty <= 0
+        item_data = (GameData::Item.try_get(item_id) rescue nil)
+        items << {
+          "id"       => item_id.to_s,
+          "name"     => (item_data ? item_data.name.to_s : item_id.to_s),
+          "pocket"   => pocket_idx,
+          "quantity" => qty
+        }
+        return items if items.length >= max_items
+      end
+    end
+    items
+  rescue Exception
+    []
+  end
+
   def self.serialize_state
     mode = detect_mode
     scene_name = $scene ? $scene.class.name : nil
-    battle_info = nil
-    if mode == "battle"
-      battle_info = {
-        "in_battle" => true,
-        "scene"     => scene_name
-      }
-    end
+    battle_info = respond_to?(:serialize_battle) ? serialize_battle : nil
     {
       "bridge_version" => VERSION,
       "frame"          => (Graphics.respond_to?(:frame_count) ? Graphics.frame_count.to_i : 0),
@@ -138,6 +173,7 @@ module AnilAIBridge
       "mode"           => mode,
       "player"         => serialize_player,
       "party"          => serialize_party,
+      "bag"            => serialize_bag_summary,
       "dialogue"       => {
         "active"  => !@active_message.nil?,
         "text"    => @active_message,

@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from anil_bot.agent.memory import AgentMemory
+from anil_bot.agent.tools import READ_ONLY_TOOLS, TOOL_DECLARATIONS, AgentToolbox
+from anil_bot.bridge_client import BridgeClient
+from anil_bot.knowledge.guide_index import GuideSearch
+from anil_bot.models import GameState
+
+PLANNER_SYSTEM_PROMPT = """Eres el Planificador Estratégico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
+Recibirás el estado actual del juego, el motivo de replanificación, la memoria reciente y fragmentos de la guía oficial del Modo Completo.
+Responde ÚNICAMENTE con un objeto JSON válido con las claves:
+{
+  "current_goal": "objetivo claro a medio plazo (1 frase)",
+  "subgoals": ["paso concreto 1", "paso concreto 2", "paso concreto 3"],
+  "advice": "consejo táctico breve (tipos recomendados, NPC o evento clave, si está atascado cómo desatascarse)"
+}"""
+
+TACTICAL_SYSTEM_PROMPT = """Eres el Ejecutor Táctico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
+Reglas:
+1. En modo 'dialogue', usa advance_dialogue().
+2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index).
+3. En modo 'overworld', usa nearby_events (warps o NPCs) con interact_event(event_id) o walk_to(x, y) / step(direction).
+4. En modo 'battle': si phase == 'animating', llama a wait_for_battle_menu(). En command_menu o fight_menu, prioriza movimientos con mayor effectiveness * power * (1.5 si stab) usando battle_use_move(slot), o battle_switch(party_slot) si estás en desventaja grave, o battle_run() si es un salvaje innecesario y estás bajo de PS.
+5. En modo 'title' o 'menu', usa press_button('USE') o direcciones según corresponda.
+6. Llama SIEMPRE a una o más herramientas para actuar; no respondas solo texto si puedes ejecutar una acción."""
+
+
+def load_dotenv_if_present(env_path: Path | None = None) -> None:
+    candidate = env_path or (Path(__file__).resolve().parents[3] / ".env")
+    if not candidate.exists():
+        return
+    for raw in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def _extract_json_block(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    candidate = fenced.group(1) if fenced else text.strip()
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(candidate[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+class HierarchicalAgent:
+    """Two-tier Gemini agent: fast tactical model per turn + planner on key triggers."""
+
+    def __init__(
+        self,
+        genai_client: Any,
+        toolbox: AgentToolbox,
+        memory: AgentMemory,
+        tactical_model: str = "gemini-3.5-flash-lite",
+        planner_model: str = "gemini-4-hydrogen",
+        dry_run: bool = False,
+        state_file: Path | None = None,
+    ) -> None:
+        self.genai = genai_client
+        self.toolbox = toolbox
+        self.memory = memory
+        self.tactical_model = tactical_model
+        self.planner_model = planner_model
+        self.dry_run = dry_run
+        self.state_file = state_file
+
+    def run_planner(self, state: GameState, triggers: list[str]) -> dict[str, Any]:
+        map_name = state.player.map_name if state.player else ""
+        query = f"{map_name} {self.memory.current_goal}".strip() or "inicio"
+        guide_hits = self.toolbox.guides.search(query, limit=3)
+
+        planner_payload = {
+            "triggers": triggers,
+            "state": self.toolbox.compact_state_dict(state),
+            "previous_goal": self.memory.current_goal,
+            "recent_actions": self.memory.recent_actions[-6:],
+            "notes": self.memory.notes[-5:],
+            "guide_snippets": guide_hits,
+        }
+        interaction = self.genai.interactions.create(
+            model=self.planner_model,
+            system_instruction=PLANNER_SYSTEM_PROMPT,
+            input=json.dumps(planner_payload, ensure_ascii=False),
+            store=False,
+        )
+        raw_text = getattr(interaction, "output_text", None) or ""
+        parsed = _extract_json_block(raw_text)
+        if parsed:
+            if parsed.get("current_goal"):
+                self.memory.current_goal = str(parsed["current_goal"])
+            if isinstance(parsed.get("subgoals"), list):
+                self.memory.subgoals = [str(s) for s in parsed["subgoals"][:5]]
+            if parsed.get("advice"):
+                self.memory.add_note(f"[Planner] {parsed['advice']}")
+        elif raw_text.strip():
+            self.memory.add_note(f"[Planner] {raw_text.strip()}")
+
+        if "stuck" in triggers:
+            self.memory.stuck_counter = 0
+
+        return {
+            "triggers": triggers,
+            "goal": self.memory.current_goal,
+            "subgoals": self.memory.subgoals,
+            "raw": raw_text,
+        }
+
+    def run_turn(self) -> dict[str, Any]:
+        state = self.toolbox.get_enriched_state()
+        triggers = self.memory.observe_state(state)
+
+        planner_result = None
+        if triggers:
+            planner_result = self.run_planner(state, triggers)
+
+        self.memory.turn_count += 1
+        executed: list[dict[str, Any]] = []
+        observations: list[dict[str, Any]] = []
+        final_text = ""
+
+        for _round in range(2):
+            turn_payload = {
+                "turn": self.memory.turn_count,
+                "current_goal": self.memory.current_goal,
+                "subgoals": self.memory.subgoals,
+                "notes": self.memory.notes[-5:],
+                "recent_actions": self.memory.recent_actions[-5:],
+                "state": self.toolbox.compact_state_dict(state),
+            }
+            if observations:
+                turn_payload["tool_observations"] = observations
+
+            interaction = self.genai.interactions.create(
+                model=self.tactical_model,
+                system_instruction=TACTICAL_SYSTEM_PROMPT,
+                input=json.dumps(turn_payload, ensure_ascii=False),
+                tools=TOOL_DECLARATIONS,
+                store=False,
+            )
+            final_text = getattr(interaction, "output_text", None) or ""
+            steps = getattr(interaction, "steps", None) or []
+            calls = [s for s in steps if getattr(s, "type", None) == "function_call"]
+
+            if not calls:
+                break
+
+            only_read_only = True
+            for call in calls:
+                tool_name = str(getattr(call, "name", ""))
+                tool_args = dict(getattr(call, "arguments", None) or {})
+                if tool_name not in READ_ONLY_TOOLS:
+                    only_read_only = False
+
+                if self.dry_run and tool_name not in READ_ONLY_TOOLS:
+                    result = {"dry_run": True, "would_call": tool_name, "args": tool_args}
+                else:
+                    result = self.toolbox.execute(tool_name, tool_args)
+
+                summary = self.toolbox.summarize_result(result)
+                self.memory.record_action(tool_name, tool_args, summary)
+                executed.append({"tool": tool_name, "args": tool_args, "result": result})
+                observations.append({"tool": tool_name, "result": result})
+
+            if not only_read_only or self.dry_run:
+                break
+            state = self.toolbox.get_enriched_state()
+
+        if self.state_file is not None:
+            self.memory.save(self.state_file)
+
+        return {
+            "turn": self.memory.turn_count,
+            "planner": planner_result,
+            "executed": executed,
+            "text": final_text,
+        }
+
+    def run(self, max_turns: int = 20, turn_delay: float = 0.4) -> list[dict[str, Any]]:
+        history: list[dict[str, Any]] = []
+        try:
+            for _ in range(max_turns):
+                res = self.run_turn()
+                history.append(res)
+                print(
+                    f"[Turn {res['turn']}] goal='{self.memory.current_goal}' "
+                    f"actions={[a['tool'] for a in res['executed']]}"
+                )
+                if turn_delay > 0:
+                    time.sleep(turn_delay)
+        except KeyboardInterrupt:
+            print("\nAgente detenido por el usuario.")
+        finally:
+            if self.state_file is not None:
+                self.memory.save(self.state_file)
+        return history
+
+
+def build_default_agent(
+    tactical_model: str = "gemini-3.5-flash-lite",
+    planner_model: str = "gemini-4-hydrogen",
+    dry_run: bool = False,
+    state_file: Path = Path("agent_state.json"),
+) -> HierarchicalAgent:
+    load_dotenv_if_present()
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError(
+            "GEMINI_API_KEY no está configurada. Crea un archivo .env a partir de .env.example o define $env:GEMINI_API_KEY."
+        )
+
+    from google import genai
+
+    genai_client = genai.Client()
+    bridge = BridgeClient(
+        host=os.environ.get("ANIL_BRIDGE_HOST", "127.0.0.1"),
+        port=int(os.environ.get("ANIL_AI_PORT", "4567")),
+    )
+    memory = AgentMemory.load(state_file)
+    toolbox = AgentToolbox(client=bridge, memory=memory, guide_search=GuideSearch())
+    return HierarchicalAgent(
+        genai_client=genai_client,
+        toolbox=toolbox,
+        memory=memory,
+        tactical_model=tactical_model,
+        planner_model=planner_model,
+        dry_run=dry_run,
+        state_file=state_file,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run hierarchical Gemini agent for Pokémon Añil v4.14.")
+    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--tactical-model", default="gemini-3.5-flash-lite")
+    parser.add_argument("--planner-model", default="gemini-4-hydrogen")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--state-file", type=Path, default=Path("agent_state.json"))
+    parser.add_argument("--turn-delay", type=float, default=0.4)
+    args = parser.parse_args()
+
+    agent = build_default_agent(
+        tactical_model=args.tactical_model,
+        planner_model=args.planner_model,
+        dry_run=args.dry_run,
+        state_file=args.state_file,
+    )
+    agent.run(max_turns=args.max_turns, turn_delay=args.turn_delay)
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from anil_bot.bridge_client import BridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.server import create_app
+from tests.test_battle_skills import FakeBattleServer
 from tests.test_bridge_and_skills import FakeAnilGameServer
 
 
@@ -39,6 +40,15 @@ def test_server_endpoints_and_guide_search() -> None:
         assert r_state.status_code == 200
         assert r_state.json()["player"]["map_name"] == "Pueblo Paleta"
 
+        # Default press without specifying button uses USE
+        r_press_default = http.post("/skills/press", json={})
+        assert r_press_default.status_code == 200
+        assert r_press_default.json()["data"]["button"] == "USE"
+
+        # Invalid button literal returns HTTP 422 instead of 503
+        r_press_invalid = http.post("/skills/press", json={"button": "string", "frames": 4})
+        assert r_press_invalid.status_code == 422
+
         r_walk = http.post("/skills/walk-to", json={"x": 2, "y": 2})
         assert r_walk.status_code == 200
         walk_data = r_walk.json()
@@ -52,6 +62,28 @@ def test_server_endpoints_and_guide_search() -> None:
         assert len(hits) >= 1
         assert hits[0]["page"] == 5
         assert "Brock" in hits[0]["snippet"]
+    finally:
+        bridge.close()
+        srv.stop()
+
+
+def test_server_battle_endpoints() -> None:
+    srv = FakeBattleServer(wild=True)
+    srv.start()
+    bridge = BridgeClient(port=srv.port, timeout=2.0)
+    app = create_app(client=bridge, guide_search=GuideSearch(pages=[]), poll_interval=0.005)
+    http = TestClient(app)
+    try:
+        r_status = http.get("/battle/status")
+        assert r_status.status_code == 200
+        data = r_status.json()
+        assert data["success"] is True
+        assert data["data"]["battle"]["player_active"][0]["moves"][2]["effectiveness"] == 4.0
+
+        r_move = http.post("/skills/battle/use-move", json={"slot": 2})
+        assert r_move.status_code == 200
+        assert r_move.json()["success"] is True
+        assert srv.last_used_move == 2
     finally:
         bridge.close()
         srv.stop()

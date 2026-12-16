@@ -1,4 +1,4 @@
 Name       = Anil AI Bridge
-Version    = 0.1.0
+Version    = 0.2.0
 Essentials = 21.1
 Credits    = AnilAIBot
