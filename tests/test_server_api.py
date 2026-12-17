@@ -127,6 +127,14 @@ def test_dashboard_html_and_snapshot(tmp_path: Path) -> None:
         assert "north" in snap["frontiers"]
         assert snap["agent"]["current_goal"] == "Curar a gato con Joy"
         assert snap["agent"]["turn_count"] == 12
+
+        r_hint = http.post("/agent/hint", json={"hint": "Ve hacia el Bosque Verde", "reset_goal": True})
+        assert r_hint.status_code == 200
+        assert r_hint.json()["ok"] is True
+        assert r_hint.json()["user_hint"] == "Ve hacia el Bosque Verde"
+
+        r_snap2 = http.get("/dashboard/snapshot", params={"radius": 10})
+        assert r_snap2.json()["agent"]["user_hint"] == "Ve hacia el Bosque Verde"
     finally:
         bridge.close()
         srv.stop()

@@ -10,19 +10,28 @@ from typing import Any
 
 import httpx
 
-from anil_bot.agent.memory import AgentMemory
+from anil_bot.agent.memory import DEFAULT_GOAL, AgentMemory
 from anil_bot.agent.tools import READ_ONLY_TOOLS, TOOL_DECLARATIONS, AgentToolbox
 from anil_bot.bridge_client import BridgeClient, HttpBridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.models import GameState
 
 PLANNER_SYSTEM_PROMPT = """Eres el Planificador Estratégico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
-Recibirás el estado actual del juego, el motivo de replanificación, la memoria reciente y fragmentos de la guía oficial del Modo Completo (que está en español).
+REGLA CRÍTICA ANTI-ALUCINACIÓN:
+Pokémon Añil es un fangame moderno, NO Pokémon Rojo/Rojo Fuego de 1996.
+- PROHIBIDO inventar misiones clásicas como el "Paquete de Oak" o buscar una Tienda Pokémon separada si no aparece en `dialogue_log` ni en `guide_snippets` (en Pokémon Añil el vendedor suele estar dentro del Centro Pokémon).
+- Prioriza estrictamente en este orden:
+  1) `user_hint` (si el usuario dio una pista directa, es la máxima prioridad).
+  2) `dialogue_log` (lo que los NPCs del juego dijeron de verdad).
+  3) `guide_snippets` (progresión real de jefes/rutas en Modo Completo: Lab Oak -> Ruta 20/22 opcional -> Ruta 2 sur / Bosque Verde -> Norman -> Brock en Ciudad Plateada).
+  4) Exploración empírica: hablar con NPCs con `talked=false` y cruzar salidas/warps con `known_dest=null` (evitando repetir los ya listados en `visited_warps`).
+- Si recibes el trigger `stale_goal` o `stuck`, ABANDONA la hipótesis anterior y ordena hablar con NPCs nuevos o explorar otra salida del mapa.
+
 Responde ÚNICAMENTE con un objeto JSON válido con las claves:
 {
   "current_goal": "objetivo claro a medio plazo (1 frase)",
   "subgoals": ["paso concreto 1", "paso concreto 2", "paso concreto 3"],
-  "advice": "consejo táctico breve (usa siempre nombres en español como Pueblo Paleta, Ciudad Verde, Centro Pokémon, Tienda Pokémon, Paquete de Oak; recuerda que enter_warp sirve para puertas/salidas e interact_event habla por encima de mostradores como Joy)"
+  "advice": "consejo táctico breve en español (enter_warp para puertas/salidas, interact_event habla por encima de mostradores)"
 }"""
 
 TACTICAL_SYSTEM_PROMPT = """Eres el Ejecutor Táctico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
@@ -30,11 +39,11 @@ Reglas:
 1. En modo 'dialogue', usa advance_dialogue().
 2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index).
 3. En modo 'overworld':
-   - Para puertas, escaleras o salidas (warp=true o trigger='touch'), usa SIEMPRE enter_warp(event_id).
-   - Para hablar con NPCs o coger objetos, usa interact_event(event_id); funciona incluso por encima de mostradores de 1 casilla (como Enfermera Joy o dependientes).
-   - Si no ves destino claro o walk_to devuelve 'no_path', llama a get_map_grid(): te devuelve un ascii_map (@=tú, .=libre, #=muro/mostrador, W=warp, E=evento, G=hierba) y reachable_frontiers (coordenadas garantizadas alcanzables hacia north/south/east/west). Camina hacia una frontera o usa eventos con reachable=true.
+   - Si no sabes qué hacer o faltan pistas en la zona, habla con NPCs accesibles que tengan `talked=false` usando interact_event(event_id). interact_event también habla por encima de mostradores de 1 casilla (Joy, vendedor).
+   - Para puertas, escaleras o salidas (warp=true o trigger='touch'), usa SIEMPRE enter_warp(event_id). Evita volver a entrar por warps cuyo `known_dest` ya visitaste sin motivo claro (salvo entrar al Centro Pokémon a curar si tienes poca vida o estado alterado).
+   - Si no ves destino claro o walk_to devuelve 'no_path', llama a get_map_grid(): devuelve ascii_map (@=tú, .=libre, #=muro/mostrador, W=warp, E=evento, G=hierba) y reachable_frontiers (coordenadas garantizadas alcanzables hacia north/south/east/west).
    - Los Pokémon salvajes visibles en el mapa son eventos transitables/interactuables: puedes ir hacia ellos para entrenar o capturar si estás sano, o rodearlos si estás débil.
-   - Si buscas en la guía con search_guide, usa SIEMPRE términos en español (ej. 'Ciudad Verde', 'Tienda Pokémon', 'Paquete de Oak').
+   - Si usas search_guide, usa SIEMPRE términos en español y no repitas búsquedas vacías sin moverte.
 4. En modo 'battle':
    - Si phase == 'animating' o 'intro', llama a wait_for_battle_menu() para avanzar los mensajes internos del combate.
    - En command_menu o fight_menu, prioriza movimientos con mayor effectiveness * power * (1.5 si stab) usando battle_use_move(slot), o battle_switch(party_slot) si estás en desventaja grave, o battle_run() si es un salvaje innecesario y estás bajo de PS.
@@ -85,6 +94,7 @@ class HierarchicalAgent:
         planner_model: str = "gemini-4-hydrogen",
         dry_run: bool = False,
         state_file: Path | None = None,
+        pause_on_dialogue: bool = False,
     ) -> None:
         self.genai = genai_client
         self.toolbox = toolbox
@@ -93,16 +103,20 @@ class HierarchicalAgent:
         self.planner_model = planner_model
         self.dry_run = dry_run
         self.state_file = state_file
+        self.pause_on_dialogue = pause_on_dialogue
 
     def run_planner(self, state: GameState, triggers: list[str]) -> dict[str, Any]:
         map_name = state.player.map_name if state.player else ""
-        query = f"{map_name} {self.memory.current_goal}".strip() or "inicio"
+        query = f"{map_name} {self.memory.user_hint or self.memory.current_goal}".strip() or "inicio"
         guide_hits = self.toolbox.guides.search(query, limit=3)
 
         planner_payload = {
             "triggers": triggers,
+            "user_hint": self.memory.user_hint,
             "state": self.toolbox.compact_state_dict(state),
             "previous_goal": self.memory.current_goal,
+            "dialogue_log": self.memory.dialogue_log[-10:],
+            "visited_warps": self.memory.visited_warps,
             "recent_actions": self.memory.recent_actions[-6:],
             "notes": self.memory.notes[-5:],
             "guide_snippets": guide_hits,
@@ -125,6 +139,9 @@ class HierarchicalAgent:
         elif raw_text.strip():
             self.memory.add_note(f"[Planner] {raw_text.strip()}")
 
+        self.memory.pending_clue_replan = False
+        self.memory.turns_on_current_goal = 0
+        self.memory.user_hint = None
         if "stuck" in triggers:
             self.memory.stuck_counter = 0
 
@@ -135,7 +152,18 @@ class HierarchicalAgent:
             "raw": raw_text,
         }
 
+    def _sync_external_hint(self) -> None:
+        if self.state_file is None or not self.state_file.exists():
+            return
+        disk_mem = AgentMemory.load(self.state_file)
+        if disk_mem.current_goal == DEFAULT_GOAL and disk_mem.turns_on_current_goal == 0 and self.memory.current_goal != DEFAULT_GOAL:
+            self.memory.reset_goal(disk_mem.user_hint)
+        elif disk_mem.user_hint and disk_mem.user_hint != self.memory.user_hint:
+            self.memory.user_hint = disk_mem.user_hint
+
     def run_turn(self) -> dict[str, Any]:
+        self._sync_external_hint()
+        self.toolbox.last_captured_dialogue.clear()
         state = self.toolbox.get_enriched_state()
         triggers = self.memory.observe_state(state)
 
@@ -153,6 +181,7 @@ class HierarchicalAgent:
                 "turn": self.memory.turn_count,
                 "current_goal": self.memory.current_goal,
                 "subgoals": self.memory.subgoals,
+                "dialogue_log": self.memory.dialogue_log[-5:],
                 "notes": self.memory.notes[-5:],
                 "recent_actions": self.memory.recent_actions[-5:],
                 "state": self.toolbox.compact_state_dict(state),
@@ -198,10 +227,12 @@ class HierarchicalAgent:
         if self.state_file is not None:
             self.memory.save(self.state_file)
 
+        captured = list(self.toolbox.last_captured_dialogue)
         return {
             "turn": self.memory.turn_count,
             "planner": planner_result,
             "executed": executed,
+            "dialogues": captured,
             "text": final_text,
         }
 
@@ -215,6 +246,10 @@ class HierarchicalAgent:
                     f"[Turn {res['turn']}] goal='{self.memory.current_goal}' "
                     f"actions={[a['tool'] for a in res['executed']]}"
                 )
+                for line in res.get("dialogues") or []:
+                    print(f"  [Diálogo] {line}")
+                if self.pause_on_dialogue and (res.get("dialogues")):
+                    input("  [Pausa por diálogo] Pulsa Enter para continuar...")
                 if turn_delay > 0:
                     time.sleep(turn_delay)
         except KeyboardInterrupt:
@@ -257,6 +292,9 @@ def build_default_agent(
     dry_run: bool = False,
     state_file: Path = Path("agent_state.json"),
     server_url: str = "auto",
+    hint: str | None = None,
+    reset_goal: bool = False,
+    pause_on_dialogue: bool = False,
 ) -> HierarchicalAgent:
     load_dotenv_if_present()
     if not os.environ.get("GEMINI_API_KEY"):
@@ -269,6 +307,10 @@ def build_default_agent(
     genai_client = genai.Client()
     bridge = select_bridge_client(server_url=server_url)
     memory = AgentMemory.load(state_file)
+    if reset_goal:
+        memory.reset_goal(hint)
+    elif hint:
+        memory.user_hint = hint.strip()
     toolbox = AgentToolbox(client=bridge, memory=memory, guide_search=GuideSearch())  # type: ignore[arg-type]
     return HierarchicalAgent(
         genai_client=genai_client,
@@ -278,6 +320,7 @@ def build_default_agent(
         planner_model=planner_model,
         dry_run=dry_run,
         state_file=state_file,
+        pause_on_dialogue=pause_on_dialogue,
     )
 
 
@@ -294,6 +337,9 @@ def main() -> None:
         default="auto",
         help="Bridge routing: 'auto' (use http://127.0.0.1:8000 if active), 'direct' (TCP 4567), or explicit URL.",
     )
+    parser.add_argument("--hint", default=None, help="Direct user hint/instruction for the planner.")
+    parser.add_argument("--reset-goal", action="store_true", help="Clear current stuck goal before starting.")
+    parser.add_argument("--pause-on-dialogue", action="store_true", help="Pause and wait for Enter whenever a new dialogue is read.")
     args = parser.parse_args()
 
     agent = build_default_agent(
@@ -302,6 +348,9 @@ def main() -> None:
         dry_run=args.dry_run,
         state_file=args.state_file,
         server_url=args.server_url,
+        hint=args.hint,
+        reset_goal=args.reset_goal,
+        pause_on_dialogue=args.pause_on_dialogue,
     )
     agent.run(max_turns=args.max_turns, turn_delay=args.turn_delay)
 

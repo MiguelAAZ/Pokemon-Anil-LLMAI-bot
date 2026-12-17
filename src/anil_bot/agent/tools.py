@@ -233,6 +233,7 @@ class AgentToolbox:
         self.basic = BasicSkills(client, poll_interval=poll_interval)
         self.battle = BattleSkills(client, type_chart=self.chart, poll_interval=poll_interval)
         self.guides = guide_search if guide_search is not None else GuideSearch()
+        self.last_captured_dialogue: list[str] = []
 
     def get_enriched_state(self) -> GameState:
         state = self.basic.get_state()
@@ -261,6 +262,10 @@ class AgentToolbox:
                 "text": state.dialogue.text,
                 "choices": state.dialogue.choices.model_dump() if state.dialogue.choices else None,
             }
+            if state.dialogue.text:
+                map_id = state.player.map_id if state.player else -1
+                map_name = state.player.map_name if state.player else ""
+                self.memory.record_dialogue(map_id, map_name, [state.dialogue.text])
         if state.party:
             payload["party"] = [
                 {
@@ -273,6 +278,7 @@ class AgentToolbox:
                 for p in state.party
             ]
         if state.nearby_events and state.mode == "overworld":
+            cur_map = state.player.map_id if state.player else -1
             payload["nearby_events"] = [
                 {
                     "id": e.id,
@@ -283,6 +289,8 @@ class AgentToolbox:
                     "to_map": e.target_map_id,
                     "trigger": "touch" if e.trigger in (1, 2) else "action",
                     "active": e.has_commands,
+                    "talked": self.memory.has_talked(cur_map, e.id),
+                    "known_dest": self.memory.known_warp_dest(cur_map, e.id),
                 }
                 for e in state.nearby_events[:15]
             ]
@@ -322,6 +330,8 @@ class AgentToolbox:
                             "trigger": "touch" if e.trigger in (1, 2) else "action",
                             "reachable": is_reach,
                             "has_commands": e.has_commands,
+                            "talked": self.memory.has_talked(grid.map_id, e.id),
+                            "known_dest": self.memory.known_warp_dest(grid.map_id, e.id),
                         }
                     )
                 return {
@@ -351,19 +361,60 @@ class AgentToolbox:
                 res = self.basic.turn(args["direction"])
                 return {"success": res.success, "reason": res.reason}
             if name == "interact_event":
+                ev_id = int(args["event_id"])
+                pre_map = self.memory.last_map_id or -1
                 res = self.basic.interact_event(
-                    int(args["event_id"]),
+                    ev_id,
                     max_steps=int(args.get("max_steps", 40)),
                 )
+                if res.success:
+                    cur_map = (
+                        res.state.player.map_id
+                        if res.state and res.state.player
+                        else pre_map
+                    )
+                    cur_map_name = (
+                        res.state.player.map_name
+                        if res.state and res.state.player
+                        else ""
+                    )
+                    self.memory.mark_talked(cur_map, ev_id)
+                    if res.state and res.state.dialogue.text:
+                        self.memory.record_dialogue(cur_map, cur_map_name, [res.state.dialogue.text])
+                        self.last_captured_dialogue.append(res.state.dialogue.text)
                 return {"success": res.success, "reason": res.reason, "data": res.data}
             if name == "enter_warp":
+                ev_id = int(args["event_id"])
+                pre_state = self.basic.get_state()
+                from_map_id = pre_state.player.map_id if pre_state.player else (self.memory.last_map_id or -1)
                 res = self.basic.enter_warp(
-                    int(args["event_id"]),
+                    ev_id,
                     max_steps=int(args.get("max_steps", 40)),
                 )
+                if res.reason == "map_changed" and res.state and res.state.player:
+                    self.memory.record_warp(
+                        from_map_id,
+                        ev_id,
+                        res.state.player.map_id,
+                        res.state.player.map_name,
+                    )
                 return {"success": res.success, "reason": res.reason, "data": res.data}
             if name == "advance_dialogue":
                 res = self.basic.advance_dialogue(max_presses=int(args.get("max_presses", 30)))
+                texts = list(res.data.get("texts") or []) if isinstance(res.data, dict) else []
+                if texts:
+                    cur_map = (
+                        res.state.player.map_id
+                        if res.state and res.state.player
+                        else (self.memory.last_map_id or -1)
+                    )
+                    cur_map_name = (
+                        res.state.player.map_name
+                        if res.state and res.state.player
+                        else ""
+                    )
+                    self.memory.record_dialogue(cur_map, cur_map_name, texts)
+                    self.last_captured_dialogue.extend(texts)
                 return {"success": res.success, "reason": res.reason, "data": res.data}
             if name == "select_choice":
                 res = self.basic.select_choice(int(args["index"]))

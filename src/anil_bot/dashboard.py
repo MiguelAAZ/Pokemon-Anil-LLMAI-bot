@@ -328,6 +328,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .hp-fill.low { background: var(--err); }
 
     .muted { color: var(--muted); font-size: 0.82rem; }
+
+    .hint-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .hint-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      font: inherit;
+      font-size: 0.84rem;
+      padding: 6px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .dlg-log {
+      max-height: 220px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .dlg-entry {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      font-size: 0.82rem;
+    }
+
+    .dlg-meta {
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
   </style>
 </head>
 <body>
@@ -400,6 +449,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div id="noteBox" class="note-box" style="display:none"></div>
         <div class="muted" style="margin-bottom:4px;">Últimas acciones:</div>
         <div id="actionsList" class="muted"></div>
+        <form id="hintForm" class="hint-form">
+          <div class="hint-row">
+            <input id="hintInput" type="text" maxlength="400" placeholder="Enviar pista al agente (ej. Sal por el norte hacia Ruta 2)">
+            <button type="submit">Enviar pista</button>
+          </div>
+          <div class="hint-row muted">
+            <label><input id="hintReset" type="checkbox" checked> Reiniciar objetivo actual</label>
+            <span id="hintStatus"></span>
+          </div>
+        </form>
       </div>
 
       <div id="battleCard" class="card" style="display:none">
@@ -418,6 +477,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <h2>Diálogo / Elecciones</h2>
         <div id="dialogueBox" class="muted">Sin diálogo activo</div>
+      </div>
+
+      <div class="card">
+        <h2>Historial de Pistas / Diálogos</h2>
+        <div id="dialogueLogBox" class="dlg-log scroller muted">Sin diálogos guardados aún.</div>
       </div>
     </section>
   </main>
@@ -444,9 +508,38 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const battleSummary = document.getElementById("battleSummary");
     const partyBox = document.getElementById("partyBox");
     const dialogueBox = document.getElementById("dialogueBox");
+    const dialogueLogBox = document.getElementById("dialogueLogBox");
+    const hintForm = document.getElementById("hintForm");
+    const hintInput = document.getElementById("hintInput");
+    const hintReset = document.getElementById("hintReset");
+    const hintStatus = document.getElementById("hintStatus");
 
     let paused = false;
     let inFlight = false;
+
+    hintForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = hintInput.value.trim();
+      if (!text) return;
+      hintStatus.textContent = "Enviando...";
+      try {
+        const resp = await fetch("/agent/hint", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hint: text, reset_goal: hintReset.checked }),
+        });
+        const res = await resp.json();
+        if (resp.ok && res.ok) {
+          hintStatus.textContent = "Pista guardada para el próximo turno.";
+          hintInput.value = "";
+          poll();
+        } else {
+          hintStatus.textContent = res.detail || "Error al guardar pista.";
+        }
+      } catch (err) {
+        hintStatus.textContent = String(err);
+      }
+    });
 
     const TILE_CLASS = {
       "@": "tile-player",
@@ -527,6 +620,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const div = document.createElement("div");
           div.textContent = `#${a.turn}: ${a.tool}(${JSON.stringify(a.args || {})}) -> ${a.result || ""}`;
           actionsList.appendChild(div);
+        });
+      }
+
+      dialogueLogBox.textContent = "";
+      const dlgEntries = (agent.dialogue_log || []).slice(-10).reverse();
+      if (dlgEntries.length === 0) {
+        dialogueLogBox.textContent = "Sin diálogos guardados aún.";
+      } else {
+        dlgEntries.forEach((entry) => {
+          const box = document.createElement("div");
+          box.className = "dlg-entry";
+          const meta = document.createElement("div");
+          meta.className = "dlg-meta";
+          meta.textContent = `Turno ${entry.turn ?? "-"} · ${entry.map_name || "Mapa"} (#${entry.map_id ?? "?"})`;
+          const txt = document.createElement("div");
+          txt.textContent = (entry.texts || []).join(" ");
+          box.appendChild(meta);
+          box.appendChild(txt);
+          dialogueLogBox.appendChild(box);
         });
       }
     }

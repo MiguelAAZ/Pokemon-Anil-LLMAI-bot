@@ -230,3 +230,8 @@ class BattleSwitchRequest(BaseModel):
 
 class BattleWaitMenuRequest(BaseModel):
     timeout: float = Field(default=8.0, gt=0.2, le=30.0)
+
+
+class AgentHintRequest(BaseModel):
+    hint: str = Field(min_length=1, max_length=400)
+    reset_goal: bool = True

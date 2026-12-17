@@ -15,6 +15,7 @@ from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.knowledge.type_chart import TypeChart
 from anil_bot.models import (
     AdvanceDialogueRequest,
+    AgentHintRequest,
     BattleSwitchRequest,
     BattleUseMoveRequest,
     BattleWaitMenuRequest,
@@ -128,6 +129,21 @@ def create_app(
             "frontiers": frontiers,
             "events": events_out,
             "agent": agent_data,
+        }
+
+    @app.post("/agent/hint")
+    def post_agent_hint(req: AgentHintRequest) -> dict[str, Any]:
+        mem = AgentMemory.load(agent_state_path)
+        if req.reset_goal:
+            mem.reset_goal(req.hint)
+        else:
+            mem.user_hint = req.hint.strip()
+        mem.save(agent_state_path)
+        return {
+            "ok": True,
+            "user_hint": mem.user_hint,
+            "reset_goal": req.reset_goal,
+            "current_goal": mem.current_goal,
         }
 
     @app.get("/state", response_model=GameState)
