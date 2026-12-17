@@ -3,8 +3,8 @@ from __future__ import annotations
 import time
 
 from anil_bot.bridge_client import BridgeClient
-from anil_bot.models import DirectionName, GameState, SkillResult
-from anil_bot.pathfinding import find_path, find_path_adjacent
+from anil_bot.models import DirectionName, GameState, MapGrid, SkillResult
+from anil_bot.pathfinding import compute_reachable, find_path, find_path_adjacent
 
 DIR_TO_NAME: dict[str, str] = {
     "UP": "up",
@@ -118,12 +118,28 @@ class BasicSkills:
             return SkillResult(success=True, reason="stepped", steps_taken=1, state=final_state)
         return SkillResult(success=False, reason="blocked", steps_taken=0, state=final_state)
 
+    @staticmethod
+    def _blocked_warp_tiles(
+        grid: MapGrid,
+        target: tuple[int, int] | None = None,
+    ) -> set[tuple[int, int]]:
+        blocked: set[tuple[int, int]] = set()
+        for ev in grid.events:
+            if not ev.is_warp or ev.trigger not in (1, 2):
+                continue
+            pos = (ev.x, ev.y)
+            if target is not None and pos == target:
+                continue
+            blocked.add(pos)
+        return blocked
+
     def walk_to(
         self,
         target_x: int,
         target_y: int,
         max_steps: int = 60,
         radius: int = 18,
+        avoid_warps: bool = False,
     ) -> SkillResult:
         state = self._wait_until_settled(timeout=0.5)
         if state.mode != "overworld" or state.player is None:
@@ -163,7 +179,15 @@ class BasicSkills:
                 )
 
             grid = self.client.get_map_grid(radius=radius)
-            path = find_path(grid, cur_pos, (target_x, target_y))
+            blocked = self._blocked_warp_tiles(grid, (target_x, target_y)) if avoid_warps else set()
+            path = find_path(grid, cur_pos, (target_x, target_y), blocked=blocked or None)
+            if not path and blocked:
+                # Allow crossing a warp only if target is directly adjacent (distance <= 1) to that warp
+                near_target = any(
+                    abs(bx - target_x) + abs(by - target_y) <= 1 for bx, by in blocked
+                )
+                if near_target:
+                    path = find_path(grid, cur_pos, (target_x, target_y))
             if not path:
                 return SkillResult(
                     success=False,
@@ -210,6 +234,165 @@ class BasicSkills:
             reason="arrived" if arrived else "max_steps_reached",
             steps_taken=steps_taken,
             state=final_state,
+        )
+
+    def walk_towards(
+        self,
+        target_x: int,
+        target_y: int,
+        max_steps: int = 60,
+        radius: int = 18,
+        avoid_warps: bool = True,
+    ) -> SkillResult:
+        """Walk toward (target_x, target_y) even when outside the local MapGrid window."""
+        state = self._wait_until_settled(timeout=0.5)
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_walk_in_mode_{state.mode}",
+                state=state,
+            )
+
+        start_map = state.player.map_id
+        remaining_steps = max_steps
+        total_steps = 0
+
+        for _segment in range(5):
+            if remaining_steps <= 0:
+                break
+            cur_state = self.client.get_state()
+            if cur_state.mode != "overworld" or cur_state.player is None:
+                return SkillResult(
+                    success=False,
+                    reason=f"interrupted_by_{cur_state.mode}",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                )
+            if cur_state.player.map_id != start_map:
+                return SkillResult(
+                    success=True,
+                    reason="map_changed",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                )
+
+            cur_pos = (cur_state.player.x, cur_state.player.y)
+            cur_dist = abs(cur_pos[0] - target_x) + abs(cur_pos[1] - target_y)
+            if cur_pos == (target_x, target_y):
+                return SkillResult(
+                    success=True,
+                    reason="arrived",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                )
+
+            grid = self.client.get_map_grid(radius=radius)
+            blocked = self._blocked_warp_tiles(grid, (target_x, target_y)) if avoid_warps else set()
+            direct = find_path(grid, cur_pos, (target_x, target_y), blocked=blocked or None)
+            if direct is not None:
+                res = self.walk_to(
+                    target_x,
+                    target_y,
+                    max_steps=remaining_steps,
+                    radius=radius,
+                    avoid_warps=avoid_warps,
+                )
+                total_steps += res.steps_taken
+                return SkillResult(
+                    success=res.success,
+                    reason=res.reason,
+                    steps_taken=total_steps,
+                    state=res.state,
+                    data={"target": [target_x, target_y]},
+                )
+
+            reachable, _frontiers = compute_reachable(grid, cur_pos, blocked=blocked or None)
+            candidates = reachable - {cur_pos}
+            if not candidates and blocked:
+                reachable, _frontiers = compute_reachable(grid, cur_pos)
+                candidates = reachable - {cur_pos}
+
+            if cur_dist <= 1 and (target_x, target_y) not in reachable:
+                return SkillResult(
+                    success=True,
+                    reason="arrived_adjacent",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                    data={"target": [target_x, target_y], "distance_remaining": cur_dist},
+                )
+
+            if not candidates:
+                return SkillResult(
+                    success=total_steps > 0,
+                    reason="partial_progress" if total_steps > 0 else "no_progress",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                    data={"target": [target_x, target_y], "distance_remaining": cur_dist},
+                )
+
+            best_tile = min(
+                candidates,
+                key=lambda p: (
+                    abs(p[0] - target_x) + abs(p[1] - target_y),
+                    -(abs(p[0] - cur_pos[0]) + abs(p[1] - cur_pos[1])),
+                ),
+            )
+            best_dist = abs(best_tile[0] - target_x) + abs(best_tile[1] - target_y)
+            if best_dist >= cur_dist:
+                if cur_dist <= 1:
+                    return SkillResult(
+                        success=True,
+                        reason="arrived_adjacent",
+                        steps_taken=total_steps,
+                        state=cur_state,
+                        data={"target": [target_x, target_y], "distance_remaining": cur_dist},
+                    )
+                return SkillResult(
+                    success=total_steps > 0,
+                    reason="partial_progress" if total_steps > 0 else "no_progress",
+                    steps_taken=total_steps,
+                    state=cur_state,
+                    data={"target": [target_x, target_y], "distance_remaining": cur_dist},
+                )
+
+            seg_res = self.walk_to(
+                best_tile[0],
+                best_tile[1],
+                max_steps=remaining_steps,
+                radius=radius,
+                avoid_warps=avoid_warps,
+            )
+            total_steps += seg_res.steps_taken
+            remaining_steps -= seg_res.steps_taken
+            if seg_res.reason == "map_changed":
+                return SkillResult(
+                    success=True,
+                    reason="map_changed",
+                    steps_taken=total_steps,
+                    state=seg_res.state,
+                )
+            if seg_res.reason.startswith("interrupted_by_"):
+                return SkillResult(
+                    success=False,
+                    reason=seg_res.reason,
+                    steps_taken=total_steps,
+                    state=seg_res.state,
+                )
+            if not seg_res.success and seg_res.steps_taken == 0:
+                break
+
+        final_state = self.client.get_state()
+        rem_dist = (
+            abs(final_state.player.x - target_x) + abs(final_state.player.y - target_y)
+            if final_state.player
+            else None
+        )
+        return SkillResult(
+            success=(rem_dist == 0),
+            reason="arrived" if rem_dist == 0 else ("partial_progress" if total_steps > 0 else "no_progress"),
+            steps_taken=total_steps,
+            state=final_state,
+            data={"target": [target_x, target_y], "distance_remaining": rem_dist},
         )
 
     def enter_warp(self, event_id: int, max_steps: int = 40) -> SkillResult:

@@ -17,6 +17,8 @@ from anil_bot.models import (
     AdvanceDialogueRequest,
     AgentHintRequest,
     BattleSwitchRequest,
+    BattleThrowBallRequest,
+    BattleUseItemRequest,
     BattleUseMoveRequest,
     BattleWaitMenuRequest,
     EnterWarpRequest,
@@ -31,6 +33,7 @@ from anil_bot.models import (
     StepRequest,
     TurnRequest,
     WalkToRequest,
+    WalkTowardsRequest,
 )
 from anil_bot.pathfinding import compute_reachable, find_path_adjacent, render_ascii_map
 from anil_bot.skills.basic import BasicSkills
@@ -60,7 +63,7 @@ def create_app(
 
     app = FastAPI(
         title="Pokémon Añil AI Local Server",
-        version="0.2.1",
+        version="0.4.0",
         description="Local HTTP hub, live radar dashboard, movement/battle skills, and guide search for Pokémon Añil v4.14.",
     )
 
@@ -218,6 +221,18 @@ def create_app(
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.post("/skills/walk-towards", response_model=SkillResult)
+    def skill_walk_towards(req: WalkTowardsRequest) -> SkillResult:
+        try:
+            return basic.walk_towards(
+                req.x,
+                req.y,
+                max_steps=req.max_steps,
+                radius=req.radius,
+            )
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     @app.post("/skills/interact-event", response_model=SkillResult)
     def skill_interact_event(req: InteractEventRequest) -> SkillResult:
         try:
@@ -292,6 +307,20 @@ def create_app(
     def battle_run_endpoint() -> SkillResult:
         try:
             return battle.battle_run()
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/battle/throw-ball", response_model=SkillResult)
+    def battle_throw_ball_endpoint(req: BattleThrowBallRequest) -> SkillResult:
+        try:
+            return battle.battle_throw_ball(ball_id=req.ball_id)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/battle/use-item", response_model=SkillResult)
+    def battle_use_item_endpoint(req: BattleUseItemRequest) -> SkillResult:
+        try:
+            return battle.battle_use_item(req.item_id, party_slot=req.party_slot)
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

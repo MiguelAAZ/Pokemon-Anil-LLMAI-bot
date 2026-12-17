@@ -436,6 +436,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </table>
         </div>
       </div>
+
+      <div class="card">
+        <h2>Mapa Conocido / Rutas</h2>
+        <div id="worldGraphBox" class="dlg-log scroller muted">Sin conexiones registradas aún.</div>
+      </div>
     </section>
 
     <section class="col">
@@ -520,6 +525,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const partyBox = document.getElementById("partyBox");
     const dialogueBox = document.getElementById("dialogueBox");
     const dialogueLogBox = document.getElementById("dialogueLogBox");
+    const worldGraphBox = document.getElementById("worldGraphBox");
     const hintForm = document.getElementById("hintForm");
     const hintInput = document.getElementById("hintInput");
     const hintReset = document.getElementById("hintReset");
@@ -650,6 +656,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           box.appendChild(meta);
           box.appendChild(txt);
           dialogueLogBox.appendChild(box);
+        });
+      }
+
+      worldGraphBox.textContent = "";
+      const wg = agent.world_graph || {};
+      const wgEntries = Object.values(wg);
+      if (wgEntries.length === 0) {
+        worldGraphBox.textContent = "Sin conexiones registradas aún.";
+      } else {
+        wgEntries.forEach((node) => {
+          const box = document.createElement("div");
+          box.className = "dlg-entry";
+          const meta = document.createElement("div");
+          meta.className = "dlg-meta";
+          meta.textContent = `${node.name || "Mapa"} (#${node.map_id})`;
+          box.appendChild(meta);
+
+          const warps = Object.values(node.warps || {}).filter(
+            (w) => w.to_map != null || w.blocked_reason
+          );
+          if (warps.length === 0 && (!node.landmarks || node.landmarks.length === 0)) {
+            const empty = document.createElement("div");
+            empty.className = "muted";
+            empty.textContent = "Sin salidas registradas todavía.";
+            box.appendChild(empty);
+          }
+          warps.forEach((w) => {
+            const line = document.createElement("div");
+            const pos = w.x != null && w.y != null ? `@(${w.x},${w.y})` : "";
+            const evLbl = w.event_id != null ? `ev#${w.event_id}` : "borde";
+            const dest = w.to_map != null ? `${w.to_name || "?"} (#${w.to_map})` : "desconocido";
+            line.textContent = `${evLbl} ${pos} -> ${dest}`;
+            if (w.blocked_reason) {
+              const blk = document.createElement("span");
+              blk.style.color = "var(--err)";
+              blk.textContent = ` [BLOQUEADO: ${w.blocked_reason}]`;
+              line.appendChild(blk);
+            }
+            box.appendChild(line);
+          });
+          (node.landmarks || []).forEach((lm) => {
+            const line = document.createElement("div");
+            line.className = "muted";
+            line.textContent = `★ ${lm.label} @(${lm.x},${lm.y})`;
+            box.appendChild(line);
+          });
+          worldGraphBox.appendChild(box);
         });
       }
     }

@@ -54,6 +54,45 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "walk_towards",
+        "description": "Walk toward distant coordinates (x, y) on the current map even if outside the local 18-tile grid, avoiding accidental doors/warps.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Target X tile coordinate."},
+                "y": {"type": "integer", "description": "Target Y tile coordinate."},
+                "max_steps": {"type": "integer", "description": "Maximum total steps (default 60)."},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "navigate_to_place",
+        "description": "Follow known routes in world_graph toward a previously visited map or landmark (e.g. 'Centro Pokémon', 'Ciudad Verde', 'Ruta 22') without guessing doors.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Destination map name, map_id (e.g. '31'), or landmark label."},
+                "max_steps": {"type": "integer", "description": "Maximum steps for this leg (default 60)."},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "remember_landmark",
+        "description": "Save the player's current coordinates as a named landmark on the current map.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "description": "Short landmark name (e.g. 'Entrada Bosque Verde')."},
+            },
+            "required": ["label"],
+        },
+    },
+    {
+        "type": "function",
         "name": "step",
         "description": "Take a single tile step in direction UP, DOWN, LEFT, or RIGHT.",
         "parameters": {
@@ -209,6 +248,30 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "battle_throw_ball",
+        "description": "Throw a Poké Ball in a wild battle to catch the opposing Pokémon. Optionally specify ball_id (e.g. 'POKEBALL', 'GREATBALL').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ball_id": {"type": "string", "description": "Optional specific ball ID/name; omit to auto-pick best standard Poké Ball."}
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "battle_use_item",
+        "description": "Use a bag item (such as 'POTION', 'SUPERPOTION', 'ANTIDOTE') during battle.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_id": {"type": "string", "description": "Item ID or name from medicines/bag."},
+                "party_slot": {"type": "integer", "description": "0-based party slot if item targets a party member (default 0)."},
+            },
+            "required": ["item_id"],
+        },
+    },
+    {
+        "type": "function",
         "name": "search_guide",
         "description": "Search the Pokémon Añil Modo Completo guide and FAQ for walkthrough help.",
         "parameters": {
@@ -299,6 +362,9 @@ class AgentToolbox:
             ]
         if state.nearby_events and state.mode == "overworld":
             cur_map = state.player.map_id if state.player else -1
+            cur_map_name = state.player.map_name if state.player else ""
+            if cur_map >= 0:
+                self.memory.observe_map_events(cur_map, cur_map_name, state.nearby_events)
             payload["nearby_events"] = [
                 {
                     "id": e.id,
@@ -316,6 +382,22 @@ class AgentToolbox:
             ]
         if state.battle is not None:
             payload["battle"] = state.battle.model_dump()
+        if state.mode in ("battle", "mart") and state.bag:
+            payload["pokeballs"] = [
+                {"id": b.id, "name": b.name, "qty": b.quantity}
+                for b in state.bag
+                if b.quantity > 0 and (b.pocket == 3 or "ball" in b.id.casefold())
+            ]
+            payload["medicines"] = [
+                {"id": b.id, "name": b.name, "qty": b.quantity}
+                for b in state.bag
+                if b.quantity > 0 and b.pocket == 2
+            ][:10]
+        if state.mode == "battle":
+            payload["party_count"] = len(state.party)
+            payload["party_species"] = [p.species for p in state.party]
+        if state.bag_menu is not None:
+            payload["bag_menu"] = state.bag_menu.model_dump()
         if state.mart is not None:
             payload["mart"] = state.mart.model_dump()
         return payload
@@ -328,6 +410,7 @@ class AgentToolbox:
             if name == "get_map_grid":
                 radius = int(args.get("radius", 15))
                 grid = self.bridge.get_map_grid(radius=radius)
+                self.memory.observe_map_events(grid.map_id, grid.map_name, grid.events)
                 reachable_set, frontiers = compute_reachable(grid, (grid.player_x, grid.player_y))
                 events_out = []
                 for e in grid.events[:30]:
@@ -370,21 +453,89 @@ class AgentToolbox:
                     "events": events_out,
                 }
             if name == "walk_to":
+                pre = self.basic.get_state()
                 res = self.basic.walk_to(
                     int(args["x"]),
                     int(args["y"]),
                     max_steps=int(args.get("max_steps", 60)),
                 )
+                if res.reason == "map_changed" and pre.player and res.state and res.state.player:
+                    self.memory.record_border_transition(
+                        pre.player.map_id,
+                        pre.player.map_name,
+                        pre.player.x,
+                        pre.player.y,
+                        res.state.player.map_id,
+                        res.state.player.map_name,
+                    )
                 return {"success": res.success, "reason": res.reason, "steps_taken": res.steps_taken}
+            if name == "walk_towards":
+                pre = self.basic.get_state()
+                res = self.basic.walk_towards(
+                    int(args["x"]),
+                    int(args["y"]),
+                    max_steps=int(args.get("max_steps", 60)),
+                )
+                if res.reason == "map_changed" and pre.player and res.state and res.state.player:
+                    self.memory.record_border_transition(
+                        pre.player.map_id,
+                        pre.player.map_name,
+                        pre.player.x,
+                        pre.player.y,
+                        res.state.player.map_id,
+                        res.state.player.map_name,
+                    )
+                return {
+                    "success": res.success,
+                    "reason": res.reason,
+                    "steps_taken": res.steps_taken,
+                    "data": res.data,
+                }
+            if name == "navigate_to_place":
+                target = str(args["target"])
+                max_steps = int(args.get("max_steps", 60))
+                return self._navigate_to_place(target, max_steps=max_steps)
+            if name == "remember_landmark":
+                st = self.basic.get_state()
+                if st.player is None:
+                    return {"success": False, "reason": "no_player_state"}
+                label = str(args["label"])
+                self.memory.record_landmark(
+                    st.player.map_id,
+                    st.player.map_name,
+                    label,
+                    st.player.x,
+                    st.player.y,
+                    kind="agent_note",
+                )
+                return {
+                    "success": True,
+                    "map_id": st.player.map_id,
+                    "x": st.player.x,
+                    "y": st.player.y,
+                    "label": label,
+                }
             if name == "step":
+                pre = self.basic.get_state()
                 res = self.basic.step(args["direction"])
+                if res.reason == "map_changed" and pre.player and res.state and res.state.player:
+                    self.memory.record_border_transition(
+                        pre.player.map_id,
+                        pre.player.map_name,
+                        pre.player.x,
+                        pre.player.y,
+                        res.state.player.map_id,
+                        res.state.player.map_name,
+                    )
                 return {"success": res.success, "reason": res.reason}
             if name == "turn":
                 res = self.basic.turn(args["direction"])
                 return {"success": res.success, "reason": res.reason}
             if name == "interact_event":
                 ev_id = int(args["event_id"])
-                pre_map = self.memory.last_map_id or -1
+                pre_state = self.basic.get_state()
+                pre_map = pre_state.player.map_id if pre_state.player else (self.memory.last_map_id or -1)
+                pre_ev = next((e for e in pre_state.nearby_events if e.id == ev_id), None)
                 res = self.basic.interact_event(
                     ev_id,
                     max_steps=int(args.get("max_steps", 40)),
@@ -402,13 +553,23 @@ class AgentToolbox:
                     )
                     self.memory.mark_talked(cur_map, ev_id)
                     if res.state and res.state.dialogue.text:
-                        self.memory.record_dialogue(cur_map, cur_map_name, [res.state.dialogue.text])
-                        self.last_captured_dialogue.append(res.state.dialogue.text)
+                        dlg_text = res.state.dialogue.text
+                        self.memory.record_dialogue(cur_map, cur_map_name, [dlg_text])
+                        self.last_captured_dialogue.append(dlg_text)
+                        if pre_ev is not None:
+                            self._maybe_record_sign_landmark(
+                                cur_map, cur_map_name, dlg_text, pre_ev.x, pre_ev.y
+                            )
                 return {"success": res.success, "reason": res.reason, "data": res.data}
             if name == "enter_warp":
                 ev_id = int(args["event_id"])
                 pre_state = self.basic.get_state()
                 from_map_id = pre_state.player.map_id if pre_state.player else (self.memory.last_map_id or -1)
+                from_map_name = pre_state.player.map_name if pre_state.player else ""
+                ev_info = next((e for e in pre_state.nearby_events if e.id == ev_id), None)
+                wx = ev_info.x if ev_info else None
+                wy = ev_info.y if ev_info else None
+                wname = ev_info.name if ev_info else ""
                 res = self.basic.enter_warp(
                     ev_id,
                     max_steps=int(args.get("max_steps", 40)),
@@ -419,7 +580,18 @@ class AgentToolbox:
                         ev_id,
                         res.state.player.map_id,
                         res.state.player.map_name,
+                        x=wx,
+                        y=wy,
+                        event_name=wname,
+                        from_map_name=from_map_name,
                     )
+                elif res.state and res.state.player and res.state.player.map_id == from_map_id:
+                    blk_text = res.state.dialogue.text or ""
+                    if blk_text and any(
+                        kw in blk_text.casefold()
+                        for kw in ("gimnasio", "fuera", "bebida", "bloqueado", "cerrado", "más tarde", "mas tarde")
+                    ):
+                        self.memory.record_warp_blocked(from_map_id, ev_id, blk_text, map_name=from_map_name)
                 return {"success": res.success, "reason": res.reason, "data": res.data}
             if name == "advance_dialogue":
                 res = self.basic.advance_dialogue(max_presses=int(args.get("max_presses", 30)))
@@ -465,6 +637,26 @@ class AgentToolbox:
             if name == "battle_run":
                 res = self.battle.battle_run()
                 return {"success": res.success, "reason": res.reason}
+            if name == "battle_throw_ball":
+                ball_id = args.get("ball_id")
+                res = self.battle.battle_throw_ball(ball_id=str(ball_id) if ball_id else None)
+                return {
+                    "success": res.success,
+                    "reason": res.reason,
+                    "steps_taken": res.steps_taken,
+                    "data": res.data,
+                }
+            if name == "battle_use_item":
+                res = self.battle.battle_use_item(
+                    str(args["item_id"]),
+                    party_slot=int(args.get("party_slot", 0)),
+                )
+                return {
+                    "success": res.success,
+                    "reason": res.reason,
+                    "steps_taken": res.steps_taken,
+                    "data": res.data,
+                }
             if name == "search_guide":
                 q = str(args["query"])
                 limit = int(args.get("limit", 3))
@@ -478,6 +670,178 @@ class AgentToolbox:
             return {"error": f"Unknown tool: {name}"}
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def _maybe_record_sign_landmark(
+        self, map_id: int, map_name: str, text: str, x: int, y: int
+    ) -> None:
+        clean = " ".join(text.split())
+        if len(clean) > 70:
+            return
+        lower = clean.casefold()
+        prefixes = ("centro pokémon", "centro pokemon", "escuela", "casa de", "recepción", "recepcion", "norte:", "este:", "oeste:", "sur:", "ciudad ", "pueblo ", "ruta ")
+        if any(lower.startswith(p) or p in lower for p in prefixes):
+            self.memory.record_landmark(map_id, map_name, clean, x, y, kind="sign")
+
+    def _navigate_to_place(self, target: str, max_steps: int = 60) -> dict[str, Any]:
+        state = self.basic.get_state()
+        if state.mode != "overworld" or state.player is None:
+            return {"success": False, "reason": f"cannot_navigate_in_mode_{state.mode}"}
+
+        from_map = state.player.map_id
+        from_name = state.player.map_name
+        route = self.memory.find_route(from_map, target)
+        if route is None:
+            return {
+                "success": False,
+                "reason": "destination_not_in_world_graph",
+                "known_places": [
+                    f"{n.get('name')} (#{k})" for k, n in self.memory.world_graph.items()
+                ],
+            }
+
+        if route["kind"] == "already_there":
+            return {
+                "success": True,
+                "reason": "already_at_target",
+                "map_id": from_map,
+                "map_name": from_name,
+            }
+
+        if route["kind"] == "landmark":
+            lx, ly = int(route["x"]), int(route["y"])
+            walk_res = self.basic.walk_towards(lx, ly, max_steps=max_steps, avoid_warps=True)
+            cur_st = walk_res.state or self.basic.get_state()
+            if walk_res.reason == "map_changed" and cur_st.player and cur_st.player.map_id != from_map:
+                self.memory.record_border_transition(
+                    from_map,
+                    from_name,
+                    state.player.x,
+                    state.player.y,
+                    cur_st.player.map_id,
+                    cur_st.player.map_name,
+                )
+            return {
+                "success": walk_res.success,
+                "reason": walk_res.reason,
+                "steps_taken": walk_res.steps_taken,
+                "landmark": route["label"],
+                "target": [lx, ly],
+            }
+
+        hops = route.get("hops") or []
+        if not hops:
+            return {"success": False, "reason": "empty_route"}
+        hop = hops[0]
+        hx, hy = hop.get("x"), hop.get("y")
+        ev_id = hop.get("event_id")
+        if hx is None or hy is None:
+            return {
+                "success": False,
+                "reason": "warp_coords_unknown_yet",
+                "hop": hop,
+                "hops_remaining": len(hops),
+            }
+
+        hx, hy = int(hx), int(hy)
+        dist = abs(state.player.x - hx) + abs(state.player.y - hy)
+        total_steps = 0
+        cur_state = state
+
+        if dist > 12:
+            walk_res = self.basic.walk_towards(hx, hy, max_steps=max_steps, avoid_warps=True)
+            total_steps += walk_res.steps_taken
+            cur_state = walk_res.state or self.basic.get_state()
+            if cur_state.player and cur_state.player.map_id != from_map:
+                self.memory.record_border_transition(
+                    from_map,
+                    from_name,
+                    state.player.x,
+                    state.player.y,
+                    cur_state.player.map_id,
+                    cur_state.player.map_name,
+                )
+                return {
+                    "success": True,
+                    "reason": "map_changed",
+                    "steps_taken": total_steps,
+                    "current_map": f"{cur_state.player.map_name} (#{cur_state.player.map_id})",
+                    "hops_remaining": max(0, len(hops) - 1),
+                    "arrived_at_target": cur_state.player.map_id == route["target_map_id"],
+                }
+
+        if cur_state.player is None:
+            return {"success": False, "reason": "no_player_state", "steps_taken": total_steps}
+
+        dist = abs(cur_state.player.x - hx) + abs(cur_state.player.y - hy)
+        if ev_id is not None and dist <= 12:
+            w_res = self.basic.enter_warp(int(ev_id), max_steps=30)
+            total_steps += w_res.steps_taken
+            after = w_res.state or self.basic.get_state()
+            if w_res.reason == "map_changed" and after.player:
+                self.memory.record_warp(
+                    from_map,
+                    int(ev_id),
+                    after.player.map_id,
+                    after.player.map_name,
+                    x=hx,
+                    y=hy,
+                    event_name=str(hop.get("name", "")),
+                    from_map_name=from_name,
+                )
+                return {
+                    "success": True,
+                    "reason": "map_changed",
+                    "steps_taken": total_steps,
+                    "current_map": f"{after.player.map_name} (#{after.player.map_id})",
+                    "hops_remaining": max(0, len(hops) - 1),
+                    "arrived_at_target": after.player.map_id == route["target_map_id"],
+                }
+            if after.player and after.player.map_id == from_map:
+                blk_text = after.dialogue.text or ""
+                if blk_text and any(
+                    kw in blk_text.casefold()
+                    for kw in ("gimnasio", "fuera", "bebida", "bloqueado", "cerrado", "más tarde", "mas tarde")
+                ):
+                    self.memory.record_warp_blocked(from_map, int(ev_id), blk_text, map_name=from_name)
+                return {
+                    "success": False,
+                    "reason": f"warp_failed_{w_res.reason}",
+                    "steps_taken": total_steps,
+                    "hop": hop,
+                    "hops_remaining": len(hops),
+                }
+        else:
+            # Synthetic border transition without explicit event_id: walk right onto (hx, hy)
+            w_res = self.basic.walk_towards(hx, hy, max_steps=max_steps, avoid_warps=False)
+            total_steps += w_res.steps_taken
+            after = w_res.state or self.basic.get_state()
+            if after.player and after.player.map_id != from_map:
+                self.memory.record_border_transition(
+                    from_map,
+                    from_name,
+                    cur_state.player.x,
+                    cur_state.player.y,
+                    after.player.map_id,
+                    after.player.map_name,
+                )
+                return {
+                    "success": True,
+                    "reason": "map_changed",
+                    "steps_taken": total_steps,
+                    "current_map": f"{after.player.map_name} (#{after.player.map_id})",
+                    "hops_remaining": max(0, len(hops) - 1),
+                    "arrived_at_target": after.player.map_id == route["target_map_id"],
+                }
+
+        return {
+            "success": True,
+            "reason": "approaching_hop",
+            "steps_taken": total_steps,
+            "hop": hop,
+            "distance_remaining": dist,
+            "hops_remaining": len(hops),
+            "arrived_at_target": False,
+        }
 
     @staticmethod
     def summarize_result(result: dict[str, Any]) -> str:

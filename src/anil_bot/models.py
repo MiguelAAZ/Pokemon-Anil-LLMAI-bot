@@ -53,6 +53,22 @@ class BagItemSummary(BaseModel):
     quantity: int = 1
 
 
+class BagMenuItemSummary(BaseModel):
+    index: int
+    id: str
+    name: str
+    quantity: int = 1
+
+
+class BagMenuState(BaseModel):
+    pocket: int = 1
+    pocket_name: str = ""
+    cursor_index: int = 0
+    current_item: str | None = None
+    ball_pocket: int = 3
+    items: list[BagMenuItemSummary] = Field(default_factory=list)
+
+
 class BattleMoveSummary(BaseModel):
     slot: int
     id: str
@@ -168,6 +184,7 @@ class GameState(BaseModel):
     nearby_events: list[EventSummary] = Field(default_factory=list)
     battle: BattleState | None = None
     mart: MartState | None = None
+    bag_menu: BagMenuState | None = None
 
 
 class MapGrid(BaseModel):
@@ -220,6 +237,13 @@ class WalkToRequest(BaseModel):
     radius: int = Field(default=18, ge=1, le=25)
 
 
+class WalkTowardsRequest(BaseModel):
+    x: int
+    y: int
+    max_steps: int = Field(default=60, ge=1, le=300)
+    radius: int = Field(default=18, ge=1, le=25)
+
+
 class InteractEventRequest(BaseModel):
     event_id: int
     max_steps: int = Field(default=40, ge=1, le=200)
@@ -258,3 +282,12 @@ class AgentHintRequest(BaseModel):
 class MartBuyRequest(BaseModel):
     item_index: int = Field(ge=0)
     quantity: int = Field(default=1, ge=1, le=99)
+
+
+class BattleThrowBallRequest(BaseModel):
+    ball_id: str | None = None
+
+
+class BattleUseItemRequest(BaseModel):
+    item_id: str = Field(min_length=1)
+    party_slot: int = Field(default=0, ge=0, le=5)

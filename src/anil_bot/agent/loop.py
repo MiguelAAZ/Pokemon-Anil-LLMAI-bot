@@ -20,36 +20,44 @@ PLANNER_SYSTEM_PROMPT = """Eres el Planificador Estratégico de un agente autón
 REGLA CRÍTICA ANTI-ALUCINACIÓN:
 Pokémon Añil es un fangame moderno, NO Pokémon Rojo/Rojo Fuego de 1996.
 - PROHIBIDO inventar misiones clásicas como el "Paquete de Oak" o buscar una Tienda Pokémon separada si no aparece en `dialogue_log` ni en `guide_snippets` (en Pokémon Añil el vendedor suele estar dentro del Centro Pokémon).
+- DISTINCIÓN ESTRICTA DE NOMBRES DE MAPA: respeta exactamente el nombre y `map_id` de cada zona (ej. **Ruta 22 (#5)** al oeste de Ciudad Verde NO es **Ruta 2** al norte).
 - Prioriza estrictamente en este orden:
   1) `user_hint` (si el usuario dio una pista directa, es la máxima prioridad).
   2) `dialogue_log` (lo que los NPCs del juego dijeron de verdad).
   3) `guide_snippets` (progresión real de jefes/rutas en Modo Completo: Lab Oak -> Ruta 20/22 opcional -> Ruta 2 sur / Bosque Verde -> Norman -> Brock en Ciudad Plateada).
-  4) Exploración empírica: hablar con NPCs con `talked=false` y cruzar salidas/warps con `known_dest=null` (evitando repetir los ya listados en `visited_warps`).
-- Si recibes el trigger `stale_goal` o `stuck`, ABANDONA la hipótesis anterior y ordena hablar con NPCs nuevos o explorar otra salida del mapa.
+  4) Exploración empírica: hablar con NPCs con `talked=false` y cruzar salidas/warps con `known_dest=null` (evitando repetir los ya visitados y PROHIBIDO insistir en warps marcados con `blocked` en `world_navigation`).
+- Navegación entre mapas conocidos (`world_navigation`): si necesitas volver a un mapa o edificio ya descubierto (ej. "Centro Pokémon", "Ciudad Verde", "Ruta 22"), indica usar `navigate_to_place(target)` o `walk_towards(x, y)` para no perderte ni entrar en edificios equivocados (como la Escuela).
+- Capturas y equipo: si tenemos menos de 6 Pokémon y hay Poké Balls disponibles, al explorar rutas con hierba alta podemos capturar especies nuevas con `battle_throw_ball()` tras debilitarlas.
+- Si recibes el trigger `stale_goal` o `stuck`, ABANDONA la hipótesis anterior y ordena hablar con NPCs nuevos, volver atrás según las pistas o explorar otra salida/ruta accesible.
 
 Responde ÚNICAMENTE con un objeto JSON válido con las claves:
 {
   "current_goal": "objetivo claro a medio plazo (1 frase)",
   "subgoals": ["paso concreto 1", "paso concreto 2", "paso concreto 3"],
-  "advice": "consejo táctico breve en español (enter_warp para puertas/salidas, interact_event habla por encima de mostradores)"
+  "advice": "consejo táctico breve en español (navigate_to_place para rutas conocidas, enter_warp para puertas nuevas, interact_event habla por encima de mostradores)"
 }"""
 
 TACTICAL_SYSTEM_PROMPT = """Eres el Ejecutor Táctico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
 Reglas:
 1. En modo 'dialogue' o 'item_popup' (ventanas explicativas de objeto recibido), usa advance_dialogue() (o press_button('USE')) para cerrarlo y capturar el texto.
-2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index). Si acabas de elegir comprar y sigue abierto el menú Sí/No, confirma de nuevo con select_choice(index).
+2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index). Si acabas de elegir comprar y sigue abierto el menú Sí/No, confirma de nuevo con select_choice(index). Si tras capturar un Pokémon pregunta si quieres poner un **mote** (`["Sí", "No"]`), elige "No" (índice 1).
 3. En modo 'mart', usa mart_buy(item_index, quantity) para comprar (ej. Poké Balls o Pociones según `mart.stock` y tu dinero) o mart_exit() para salir limpiamente de la tienda.
 4. En modo 'overworld':
    - Si `player.in_event == true` y un movimiento queda bloqueado, pulsa press_button('USE') o press_button('BACK') para cerrar posibles ventanas emergentes antes de reintentar caminar.
    - Si el usuario en una pista/nota pide pulsar un botón concreto (`BACK`, `USE`), obedécelo de inmediato.
+   - Para volver a un mapa o lugar ya visitado en `world_navigation` (ej. `navigate_to_place("Centro Pokémon")`, `navigate_to_place("Ciudad Verde")`, `navigate_to_place("Ruta 22")`), usa **navigate_to_place(target)** en lugar de adivinar puertas al azar. Para caminar a coordenadas lejanas (>15 casillas) en el mapa actual evitando puertas accidentales, usa **walk_towards(x, y)**.
    - Si no sabes qué hacer o faltan pistas en la zona, habla con NPCs accesibles que tengan `talked=false` usando interact_event(event_id). interact_event también habla por encima de mostradores de 1 casilla (Joy, vendedor).
-   - Para puertas, escaleras o salidas (warp=true o trigger='touch'), usa SIEMPRE enter_warp(event_id). Evita volver a entrar por warps cuyo `known_dest` ya visitaste sin motivo claro (salvo entrar al Centro Pokémon a curar si tienes poca vida o estado alterado).
-   - Si no ves destino claro o walk_to devuelve 'no_path', llama a get_map_grid(): devuelve ascii_map (@=tú, .=libre, #=muro/mostrador, W=warp, E=evento, G=hierba) y reachable_frontiers (coordenadas garantizadas alcanzables hacia north/south/east/west).
+   - Para puertas, escaleras o salidas nuevas (warp=true o trigger='touch'), usa SIEMPRE enter_warp(event_id). NO entres en warps que ya tengan `known_dest` visitado sin motivo claro ni en warps con `blocked` en `world_navigation`.
+   - Si no ves destino claro o walk_to devuelve 'no_path', llama a get_map_grid(): devuelve ascii_map (@=tú, .=libre, #=muro/mostrador, W=warp, E=evento, G=hierba, L=desnivel) y reachable_frontiers.
    - Los Pokémon salvajes visibles en el mapa son eventos transitables/interactuables: puedes ir hacia ellos para entrenar o capturar si estás sano, o rodearlos si estás débil.
    - Si usas search_guide, usa SIEMPRE términos en español y no repitas búsquedas vacías sin moverte.
 5. En modo 'battle':
    - Si phase == 'animating' o 'intro', llama a wait_for_battle_menu() para avanzar los mensajes internos del combate.
-   - En command_menu o fight_menu, prioriza movimientos con mayor effectiveness * power * (1.5 si stab) usando battle_use_move(slot), o battle_switch(party_slot) si estás en desventaja grave, o battle_run() si es un salvaje innecesario y estás bajo de PS.
+   - CAPTURA DE SALVAJES: si `battle.wild == true`, tienes Poké Balls en `pokeballs` y (`party_count < 6` o el objetivo/pista pide capturar), evalúa capturar al salvaje (especialmente si su especie aún no está en `party_species`):
+     * Si el salvaje tiene `hp_pct <= 55` (o ya está debilitado / con estado alterado), llama a **battle_throw_ball()** en vez de rematarlo.
+     * Si el salvaje tiene > 55% de PS y quieres capturarlo, usa primero un movimiento que haga daño moderado (sin riesgo obvio de KO si ya está bajo) y luego lanza Poké Ball.
+   - CURACIÓN EN COMBATE: si tu Pokémon activo está por debajo del 30% de PS en un combate importante y tienes pociones en `medicines`, puedes usar `battle_use_item(item_id, party_slot)`.
+   - En caso contrario, en command_menu o fight_menu, prioriza movimientos con mayor effectiveness * power * (1.5 si stab) usando battle_use_move(slot), o battle_switch(party_slot) si estás en desventaja grave, o battle_run() si es un salvaje innecesario y estás bajo de PS (pero NO huyas de combates salvajes mientras puedas capturar si necesitas refuerzos o el objetivo pide capturar).
 6. En modo 'title' o 'menu', usa press_button('USE') o direcciones según corresponda.
 7. Llama SIEMPRE a una o más herramientas para actuar; no respondas solo texto si puedes ejecutar una acción."""
 
@@ -120,6 +128,9 @@ class HierarchicalAgent:
             "previous_goal": self.memory.current_goal,
             "dialogue_log": self.memory.dialogue_log[-10:],
             "visited_warps": self.memory.visited_warps,
+            "world_navigation": self.memory.summarize_world_graph(
+                state.player.map_id if state.player else None
+            ),
             "recent_actions": self.memory.recent_actions[-6:],
             "notes": self.memory.notes[-5:],
             "guide_snippets": guide_hits,
@@ -189,6 +200,10 @@ class HierarchicalAgent:
                 "recent_actions": self.memory.recent_actions[-5:],
                 "state": self.toolbox.compact_state_dict(state),
             }
+            if state.mode == "overworld" and state.player is not None:
+                turn_payload["world_navigation"] = self.memory.summarize_world_graph(
+                    state.player.map_id
+                )
             if observations:
                 turn_payload["tool_observations"] = observations
 

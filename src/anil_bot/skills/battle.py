@@ -4,7 +4,22 @@ import time
 
 from anil_bot.bridge_client import BridgeClient
 from anil_bot.knowledge.type_chart import TypeChart
-from anil_bot.models import BattleState, GameState, SkillResult
+from anil_bot.models import BagMenuItemSummary, BattleState, GameState, SkillResult
+
+AUTO_BALL_PRIORITY: list[str] = [
+    "POKEBALL",
+    "GREATBALL",
+    "ULTRABALL",
+    "PREMIERBALL",
+    "HEALBALL",
+    "NESTBALL",
+    "NETBALL",
+    "REPEATBALL",
+    "TIMERBALL",
+    "LUXURYBALL",
+    "DUSKBALL",
+    "QUICKBALL",
+]
 
 
 class BattleSkills:
@@ -52,7 +67,7 @@ class BattleSkills:
         while time.monotonic() < deadline:
             if state.mode == "choice":
                 return state
-            if state.mode == "dialogue":
+            if state.mode in ("dialogue", "item_popup"):
                 self.client.press_button("USE", frames=4)
                 last_confirm = time.monotonic()
                 time.sleep(self.poll_interval * 3)
@@ -60,7 +75,12 @@ class BattleSkills:
                 continue
             if state.mode != "battle":
                 return state
-            if state.battle and state.battle.phase in ("command_menu", "fight_menu", "party_menu"):
+            if state.battle and state.battle.phase in (
+                "command_menu",
+                "fight_menu",
+                "party_menu",
+                "bag_menu",
+            ):
                 return state
             now = time.monotonic()
             if state.battle and state.battle.phase in ("animating", "intro"):
@@ -99,7 +119,10 @@ class BattleSkills:
         while time.monotonic() < deadline:
             if state.mode != "battle":
                 return state
-            if state.battle and state.battle.phase in desired_phases:
+            if (
+                ("bag_menu" in desired_phases and state.bag_menu is not None)
+                or (state.battle and state.battle.phase in desired_phases)
+            ):
                 return state
             time.sleep(self.poll_interval)
             state = self._enrich_state(self.client.get_state())
@@ -257,4 +280,288 @@ class BattleSkills:
             steps_taken=steps_taken,
             state=after,
             data={"party_slot": party_slot},
+        )
+
+    def _open_battle_bag(self, state: GameState) -> tuple[GameState, int]:
+        steps_taken = 0
+        if state.battle and state.battle.phase == "fight_menu":
+            self.client.press_button("BACK", frames=2)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 3)
+            state = self._wait_phase({"command_menu"}, timeout=2.0)
+
+        if state.battle and state.battle.phase == "command_menu":
+            steps_taken += self._navigate_2x2(state.battle.cursor_index, 1)
+            state = self._wait_phase({"bag_menu"}, timeout=3.0)
+
+        return state, steps_taken
+
+    @staticmethod
+    def _match_bag_item(
+        items: list[BagMenuItemSummary],
+        preferred_ids: list[str] | None = None,
+        match_any_pokeball: bool = False,
+    ) -> BagMenuItemSummary | None:
+        if preferred_ids:
+            for query in preferred_ids:
+                q_norm = query.strip().casefold()
+                for entry in items:
+                    if entry.quantity <= 0:
+                        continue
+                    if entry.id.casefold() == q_norm or entry.name.casefold() == q_norm:
+                        return entry
+                for entry in items:
+                    if entry.quantity <= 0:
+                        continue
+                    if q_norm in entry.id.casefold() or q_norm in entry.name.casefold():
+                        return entry
+        if match_any_pokeball:
+            for entry in items:
+                if entry.quantity <= 0:
+                    continue
+                if entry.id.casefold() != "masterball":
+                    return entry
+        return None
+
+    def _select_item_in_bag(
+        self,
+        state: GameState,
+        target_pocket: int | None,
+        preferred_ids: list[str] | None = None,
+        match_any_pokeball: bool = False,
+    ) -> tuple[bool, str, BagMenuItemSummary | None, GameState, int]:
+        steps_taken = 0
+        if state.bag_menu is None:
+            return False, "bag_menu_not_open", None, state, steps_taken
+
+        visited_pockets: set[int] = set()
+        target_item: BagMenuItemSummary | None = None
+        for _ in range(10):
+            bm = state.bag_menu
+            if bm is None:
+                break
+            visited_pockets.add(bm.pocket)
+            in_desired_pocket = target_pocket is None or bm.pocket == target_pocket
+            if in_desired_pocket:
+                target_item = self._match_bag_item(
+                    bm.items,
+                    preferred_ids=preferred_ids,
+                    match_any_pokeball=match_any_pokeball,
+                )
+                if target_item is not None or target_pocket is not None:
+                    break
+            self.client.press_button("RIGHT", frames=2)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 3)
+            state = self._enrich_state(self.client.get_state())
+            if state.bag_menu and state.bag_menu.pocket in visited_pockets and target_pocket is None:
+                break
+
+        if target_item is None or state.bag_menu is None:
+            # Close bag cleanly if open
+            if state.bag_menu is not None:
+                self.client.press_button("BACK", frames=2)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 3)
+                state = self._enrich_state(self.client.get_state())
+            return False, "item_not_found_in_bag", None, state, steps_taken
+
+        for _ in range(40):
+            bm = state.bag_menu
+            if bm is None:
+                break
+            if bm.cursor_index == target_item.index:
+                break
+            btn = "DOWN" if target_item.index > bm.cursor_index else "UP"
+            self.client.press_button(btn, frames=2)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 2)
+            state = self._enrich_state(self.client.get_state())
+
+        if state.bag_menu is None or state.bag_menu.cursor_index != target_item.index:
+            return False, "failed_to_focus_item_in_bag", target_item, state, steps_taken
+
+        # Open item subcommands ("Usar" / "Cancelar")
+        self.client.press_button("USE", frames=3)
+        steps_taken += 1
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            time.sleep(self.poll_interval * 2)
+            state = self._enrich_state(self.client.get_state())
+            if state.mode == "choice" or state.bag_menu is None:
+                break
+
+        if state.mode == "choice":
+            self.client.press_button("USE", frames=3)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 4)
+            state = self._enrich_state(self.client.get_state())
+            # Retry once if letter-by-letter prompt absorbed the first press
+            if state.mode == "choice":
+                self.client.press_button("USE", frames=3)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 4)
+                state = self._enrich_state(self.client.get_state())
+
+        return True, "item_confirmed", target_item, state, steps_taken
+
+    def battle_throw_ball(self, ball_id: str | None = None) -> SkillResult:
+        state = self.wait_for_battle_menu(timeout=8.0)
+        if state.mode != "battle" or state.battle is None:
+            return SkillResult(
+                success=False,
+                reason=f"not_in_battle_mode_{state.mode}",
+                state=state,
+            )
+
+        if not state.battle.wild:
+            return SkillResult(
+                success=False,
+                reason="cannot_catch_trainer_pokemon",
+                state=state,
+            )
+
+        # Verify at least one matching Poké Ball exists before opening the bag
+        if state.bag_menu is None:
+            ball_items = [
+                b for b in state.bag
+                if b.quantity > 0 and (b.pocket == 3 or "ball" in b.id.casefold())
+            ]
+            if ball_id:
+                q = ball_id.strip().casefold()
+                if not any(
+                    q == b.id.casefold() or q == b.name.casefold() or q in b.id.casefold() or q in b.name.casefold()
+                    for b in ball_items
+                ):
+                    return SkillResult(
+                        success=False,
+                        reason="requested_ball_not_in_bag",
+                        state=state,
+                        data={"ball_id": ball_id},
+                    )
+            elif not any(b.id.casefold() != "masterball" for b in ball_items):
+                return SkillResult(
+                    success=False,
+                    reason="no_pokeballs_in_bag",
+                    state=state,
+                )
+
+        steps_taken = 0
+        if state.bag_menu is None:
+            state, open_steps = self._open_battle_bag(state)
+            steps_taken += open_steps
+
+        if state.bag_menu is None:
+            return SkillResult(
+                success=False,
+                reason=f"expected_bag_menu_got_{state.battle.phase if state.battle else state.mode}",
+                steps_taken=steps_taken,
+                state=state,
+            )
+
+        target_pocket = state.bag_menu.ball_pocket if state.bag_menu.ball_pocket > 0 else 3
+        preferred = [ball_id] if ball_id else AUTO_BALL_PRIORITY
+        ok, reason, chosen, state, sel_steps = self._select_item_in_bag(
+            state,
+            target_pocket=target_pocket,
+            preferred_ids=preferred,
+            match_any_pokeball=(ball_id is None),
+        )
+        steps_taken += sel_steps
+        if not ok or chosen is None:
+            return SkillResult(
+                success=False,
+                reason=reason,
+                steps_taken=steps_taken,
+                state=state,
+                data={"ball_id": ball_id},
+            )
+
+        return SkillResult(
+            success=True,
+            reason="ball_thrown",
+            steps_taken=steps_taken,
+            state=state,
+            data={"ball_id": chosen.id, "ball_name": chosen.name},
+        )
+
+    def battle_use_item(self, item_id: str, party_slot: int = 0) -> SkillResult:
+        if party_slot < 0 or party_slot > 5:
+            return SkillResult(success=False, reason="invalid_party_slot")
+
+        state = self.wait_for_battle_menu(timeout=8.0)
+        if state.mode != "battle" or state.battle is None:
+            return SkillResult(
+                success=False,
+                reason=f"not_in_battle_mode_{state.mode}",
+                state=state,
+            )
+
+        target_pocket: int | None = None
+        if state.bag_menu is None:
+            q = item_id.strip().casefold()
+            match = next(
+                (
+                    b
+                    for b in state.bag
+                    if b.quantity > 0
+                    and (b.id.casefold() == q or b.name.casefold() == q or q in b.id.casefold() or q in b.name.casefold())
+                ),
+                None,
+            )
+            if match is None:
+                return SkillResult(
+                    success=False,
+                    reason="item_not_in_bag",
+                    state=state,
+                    data={"item_id": item_id},
+                )
+            target_pocket = match.pocket
+
+        steps_taken = 0
+        if state.bag_menu is None:
+            state, open_steps = self._open_battle_bag(state)
+            steps_taken += open_steps
+
+        if state.bag_menu is None:
+            return SkillResult(
+                success=False,
+                reason=f"expected_bag_menu_got_{state.battle.phase if state.battle else state.mode}",
+                steps_taken=steps_taken,
+                state=state,
+            )
+
+        ok, reason, chosen, state, sel_steps = self._select_item_in_bag(
+            state,
+            target_pocket=target_pocket,
+            preferred_ids=[item_id],
+            match_any_pokeball=False,
+        )
+        steps_taken += sel_steps
+        if not ok or chosen is None:
+            return SkillResult(
+                success=False,
+                reason=reason,
+                steps_taken=steps_taken,
+                state=state,
+                data={"item_id": item_id},
+            )
+
+        # If using medicine on multi-member party, party_menu opens
+        if state.mode == "battle" and state.battle and state.battle.phase == "party_menu":
+            for _ in range(party_slot):
+                self.client.press_button("DOWN", frames=2)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 2)
+            self.client.press_button("USE", frames=3)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 4)
+            state = self._enrich_state(self.client.get_state())
+
+        return SkillResult(
+            success=True,
+            reason="item_used",
+            steps_taken=steps_taken,
+            state=state,
+            data={"item_id": chosen.id, "item_name": chosen.name, "party_slot": party_slot},
         )

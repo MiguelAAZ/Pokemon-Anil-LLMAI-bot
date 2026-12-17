@@ -133,9 +133,14 @@ module AnilAIBridge
       end
     end
 
+    phase_out = @battle_phase
+    if respond_to?(:current_modal) && current_modal && current_modal[:type] == "bag_menu"
+      phase_out = "bag_menu"
+    end
+
     {
       "in_battle"       => true,
-      "phase"           => @battle_phase,
+      "phase"           => phase_out,
       "scene"           => ($scene ? $scene.class.name : nil),
       "wild"            => (@current_battle.wildBattle? rescue false),
       "trainer"         => (@current_battle.trainerBattle? rescue false),
@@ -193,6 +198,16 @@ if defined?(Battle::Scene)
       def pbPartyScreen(idxBattler, canCancel = false, mode = 0, &block)
         AnilAIBridge.set_battle_phase("party_menu", idxBattler, canCancel)
         anil_ai_orig_pbPartyScreen(idxBattler, canCancel, mode, &block)
+      ensure
+        AnilAIBridge.set_battle_phase("animating", idxBattler, false)
+      end
+    end
+
+    unless method_defined?(:anil_ai_orig_pbItemMenu)
+      alias anil_ai_orig_pbItemMenu pbItemMenu
+      def pbItemMenu(idxBattler, *args, &block)
+        AnilAIBridge.set_battle_phase("bag_menu", idxBattler, true)
+        anil_ai_orig_pbItemMenu(idxBattler, *args, &block)
       ensure
         AnilAIBridge.set_battle_phase("animating", idxBattler, false)
       end

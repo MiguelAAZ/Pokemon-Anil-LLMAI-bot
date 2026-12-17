@@ -27,6 +27,9 @@ module AnilAIBridge
         return "item_popup"
       when "mart_buy", "mart_quantity"
         return "mart"
+      when "bag_menu"
+        return "battle" if ($game_temp&.in_battle) || ($scene && $scene.class.name.include?("Battle"))
+        return "bag"
       end
     end
     return "choice" if @active_choices
@@ -139,10 +142,10 @@ module AnilAIBridge
   def self.serialize_bag_summary(max_items = 40)
     return [] unless $bag && $bag.respond_to?(:pockets)
     items = []
-    # Prioritize medicine (2), Poké Balls (4), items (1), key items (8), then remaining pockets
+    # Prioritize Poké Balls (3), medicine (2), items (1), key items (8), then remaining pockets
     pockets = $bag.pockets
     return [] unless pockets.is_a?(Array)
-    priority_order = [2, 4, 1, 8, 3, 5, 6, 7]
+    priority_order = [3, 2, 1, 8, 5, 7, 4, 6]
     seen_pockets = {}
     ordered_pockets = []
     priority_order.each do |p|
@@ -189,6 +192,7 @@ module AnilAIBridge
       dlg_choices ||= modal[:choices]
     end
     mart_info = respond_to?(:serialize_mart) ? serialize_mart : nil
+    bag_menu_info = respond_to?(:serialize_bag_menu) ? serialize_bag_menu : nil
     {
       "bridge_version" => VERSION,
       "frame"          => (Graphics.respond_to?(:frame_count) ? Graphics.frame_count.to_i : 0),
@@ -205,7 +209,8 @@ module AnilAIBridge
       },
       "nearby_events"  => serialize_nearby_events(12),
       "battle"         => battle_info,
-      "mart"           => mart_info
+      "mart"           => mart_info,
+      "bag_menu"       => bag_menu_info
     }
   end
 

@@ -64,6 +64,11 @@ def create_mcp_server():
         return basic.walk_to(x, y, max_steps=max_steps).model_dump()
 
     @mcp.tool()
+    def walk_towards(x: int, y: int, max_steps: int = 60) -> dict[str, Any]:
+        """Walk toward distant coordinates (x, y) across multiple local windows, avoiding accidental warps."""
+        return basic.walk_towards(x, y, max_steps=max_steps).model_dump()
+
+    @mcp.tool()
     def interact_event(event_id: int, max_steps: int = 40) -> dict[str, Any]:
         """Walk next to an event/NPC/door by event_id (even over counters), face it, and press USE."""
         return basic.interact_event(event_id, max_steps=max_steps).model_dump()
@@ -117,6 +122,16 @@ def create_mcp_server():
     def battle_run() -> dict[str, Any]:
         """Attempt to flee from a wild battle."""
         return battle.battle_run().model_dump()
+
+    @mcp.tool()
+    def battle_throw_ball(ball_id: str | None = None) -> dict[str, Any]:
+        """Throw a Poké Ball (or specified ball_id) in a wild battle."""
+        return battle.battle_throw_ball(ball_id=ball_id).model_dump()
+
+    @mcp.tool()
+    def battle_use_item(item_id: str, party_slot: int = 0) -> dict[str, Any]:
+        """Use a bag medicine/item in battle (optionally selecting party_slot)."""
+        return battle.battle_use_item(item_id, party_slot=party_slot).model_dump()
 
     @mcp.tool()
     def search_guide(query: str, limit: int = 5) -> dict[str, Any]:
