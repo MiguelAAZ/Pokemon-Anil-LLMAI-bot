@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
+from anil_bot.agent.memory import AgentMemory
 from anil_bot.bridge_client import BridgeClient, BridgeError
+from anil_bot.dashboard import DASHBOARD_HTML
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.knowledge.type_chart import TypeChart
 from anil_bot.models import (
@@ -16,6 +20,7 @@ from anil_bot.models import (
     BattleWaitMenuRequest,
     EnterWarpRequest,
     GameState,
+    HoldButtonsRequest,
     InteractEventRequest,
     MapGrid,
     PressRequest,
@@ -25,8 +30,13 @@ from anil_bot.models import (
     TurnRequest,
     WalkToRequest,
 )
+from anil_bot.pathfinding import compute_reachable, find_path_adjacent, render_ascii_map
 from anil_bot.skills.basic import BasicSkills
 from anil_bot.skills.battle import BattleSkills
+
+
+def _default_state_file() -> Path:
+    return Path(__file__).resolve().parents[2] / "agent_state.json"
 
 
 def create_app(
@@ -34,6 +44,7 @@ def create_app(
     guide_search: GuideSearch | None = None,
     type_chart: TypeChart | None = None,
     poll_interval: float = 0.04,
+    state_file: Path | None = None,
 ) -> FastAPI:
     bridge = client or BridgeClient(
         host=os.environ.get("ANIL_BRIDGE_HOST", "127.0.0.1"),
@@ -43,12 +54,17 @@ def create_app(
     basic = BasicSkills(bridge, poll_interval=poll_interval)
     battle = BattleSkills(bridge, type_chart=chart, poll_interval=poll_interval)
     guides = guide_search if guide_search is not None else GuideSearch()
+    agent_state_path = state_file or _default_state_file()
 
     app = FastAPI(
         title="Pokémon Añil AI Local Server",
-        version="0.2.0",
-        description="Local HTTP bridge, basic movement skills, battle control, and guide search for Pokémon Añil v4.14.",
+        version="0.2.1",
+        description="Local HTTP hub, live radar dashboard, movement/battle skills, and guide search for Pokémon Añil v4.14.",
     )
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard_page() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -57,6 +73,62 @@ def create_app(
             return {"ok": True, "bridge": pong, "guide_pages": guides.page_count}
         except BridgeError as exc:
             return {"ok": False, "error": str(exc), "guide_pages": guides.page_count}
+
+    @app.get("/dashboard/snapshot")
+    def dashboard_snapshot(radius: int = Query(default=14, ge=4, le=25)) -> dict[str, Any]:
+        agent_data: dict[str, Any] | None = None
+        if agent_state_path.exists():
+            agent_data = AgentMemory.load(agent_state_path).model_dump()
+
+        try:
+            state = basic.get_state()
+            if state.battle is not None:
+                state.battle = chart.enrich_battle(state.battle)
+        except BridgeError as exc:
+            return {"ok": False, "error": str(exc), "agent": agent_data}
+
+        ascii_map: str | None = None
+        frontiers: dict[str, list[int]] = {}
+        events_out: list[dict[str, Any]] = []
+        if state.player is not None:
+            try:
+                grid = bridge.get_map_grid(radius=radius)
+                ascii_map = render_ascii_map(grid)
+                reachable_set, frontiers = compute_reachable(grid, (grid.player_x, grid.player_y))
+                for ev in grid.events[:30]:
+                    is_reach = (ev.x, ev.y) in reachable_set or (
+                        find_path_adjacent(
+                            grid,
+                            (grid.player_x, grid.player_y),
+                            (ev.x, ev.y),
+                            blocked={(ev.x, ev.y)},
+                            allow_counter=True,
+                        )
+                        is not None
+                    )
+                    events_out.append(
+                        {
+                            "id": ev.id,
+                            "name": ev.name,
+                            "x": ev.x,
+                            "y": ev.y,
+                            "warp": ev.is_warp,
+                            "to_map": ev.target_map_id,
+                            "trigger": "touch" if ev.trigger in (1, 2) else "action",
+                            "reachable": is_reach,
+                        }
+                    )
+            except BridgeError:
+                pass
+
+        return {
+            "ok": True,
+            "state": state.model_dump(),
+            "ascii_map": ascii_map,
+            "frontiers": frontiers,
+            "events": events_out,
+            "agent": agent_data,
+        }
 
     @app.get("/state", response_model=GameState)
     def get_state() -> GameState:
@@ -72,6 +144,27 @@ def create_app(
     def get_map_grid(radius: int = Query(default=15, ge=1, le=25)) -> MapGrid:
         try:
             return bridge.get_map_grid(radius=radius)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/bridge/press")
+    def bridge_press(req: PressRequest) -> dict[str, Any]:
+        try:
+            return bridge.press_button(req.button, frames=req.frames)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/bridge/hold")
+    def bridge_hold(req: HoldButtonsRequest) -> dict[str, Any]:
+        try:
+            return bridge.hold_buttons(list(req.buttons), frames=req.frames)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/bridge/release")
+    def bridge_release() -> dict[str, Any]:
+        try:
+            return bridge.release_all()
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

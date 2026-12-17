@@ -5,6 +5,8 @@ import socket
 import threading
 from typing import Any
 
+import httpx
+
 from anil_bot.models import GameState, MapGrid
 
 
@@ -110,3 +112,68 @@ class BridgeClient:
 
     def release_all(self) -> dict[str, Any]:
         return dict(self._send_command("release_all"))
+
+
+class HttpBridgeClient:
+    """BridgeClient-compatible proxy talking to the local FastAPI server hub."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8000",
+        timeout: float = 5.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._owns_client = http_client is None
+        self._http = http_client or httpx.Client(base_url=self.base_url, timeout=timeout)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._http.close()
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            resp = self._http.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise BridgeError(f"HTTP hub request {method} {path} failed: {exc}") from exc
+
+        if resp.status_code >= 400:
+            detail = resp.text
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and "detail" in body:
+                    detail = str(body["detail"])
+            except ValueError:
+                pass
+            raise BridgeError(f"HTTP hub error {resp.status_code} on {path}: {detail}")
+
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise BridgeError(f"Invalid JSON response from {path}") from exc
+
+    def ping(self) -> dict[str, Any]:
+        data = self._request("GET", "/health")
+        if not data.get("ok"):
+            raise BridgeError(data.get("error") or "Bridge disconnected at server hub")
+        return dict(data.get("bridge") or {"pong": True})
+
+    def get_state(self) -> GameState:
+        return GameState.model_validate(self._request("GET", "/state"))
+
+    def get_map_grid(self, radius: int = 15) -> MapGrid:
+        return MapGrid.model_validate(self._request("GET", "/map-grid", params={"radius": radius}))
+
+    def press_button(self, button: str, frames: int = 4) -> dict[str, Any]:
+        return dict(
+            self._request("POST", "/bridge/press", json={"button": button, "frames": frames})
+        )
+
+    def hold_buttons(self, buttons: list[str], frames: int = 4) -> dict[str, Any]:
+        return dict(
+            self._request("POST", "/bridge/hold", json={"buttons": buttons, "frames": frames})
+        )
+
+    def release_all(self) -> dict[str, Any]:
+        return dict(self._request("POST", "/bridge/release"))

@@ -46,13 +46,26 @@ $env:PYTHONPATH = "src"
 python -m anil_bot.knowledge.guide_index
 ```
 
-### 3. Arrancar el servidor local HTTP (opcional para depurar en `/docs`)
+### 3. Arrancar el servidor local + Dashboard en tiempo real
+
+Con `Game.exe` abierto, arranca el servidor hub:
 
 ```powershell
 cd "E:\PokemonAñil IA\anil-ai-bot"
 $env:PYTHONPATH = "src"
 python -m anil_bot.server
 ```
+
+- **Dashboard Live Radar (ventana separada)**: abre [http://127.0.0.1:8000/](http://127.0.0.1:8000/) en tu navegador para ver en tiempo real el mapa ASCII coloreado, fronteras alcanzables, equipo, combate y objetivos del agente sin tocar la terminal del bot.
+- **Visor opcional en otra terminal PowerShell**:
+  ```powershell
+  cd "E:\PokemonAñil IA\anil-ai-bot"
+  $env:PYTHONPATH = "src"
+  python -m anil_bot.viewer
+  ```
+- **Swagger UI**: `http://127.0.0.1:8000/docs`
+
+> Con el servidor `anil_bot.server` encendido, el agente (`python -m anil_bot.agent.loop`) se conecta automáticamente a través del hub (`--server-url auto`), evitando conflictos de socket con `Game.exe`.
 
 ### 4. Lanzar el agente autónomo con Gemini
 

@@ -181,6 +181,11 @@ class PressRequest(BaseModel):
     frames: int = Field(default=4, ge=1, le=120)
 
 
+class HoldButtonsRequest(BaseModel):
+    buttons: list[ButtonName] = Field(min_length=1)
+    frames: int = Field(default=4, ge=1, le=120)
+
+
 class TurnRequest(BaseModel):
     direction: DirectionName
 

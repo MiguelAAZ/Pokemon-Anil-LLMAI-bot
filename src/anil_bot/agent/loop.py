@@ -8,9 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from anil_bot.agent.memory import AgentMemory
 from anil_bot.agent.tools import READ_ONLY_TOOLS, TOOL_DECLARATIONS, AgentToolbox
-from anil_bot.bridge_client import BridgeClient
+from anil_bot.bridge_client import BridgeClient, HttpBridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.models import GameState
 
@@ -223,11 +225,38 @@ class HierarchicalAgent:
         return history
 
 
+def select_bridge_client(server_url: str = "auto") -> BridgeClient | HttpBridgeClient:
+    mode = (server_url or "auto").strip()
+    if mode.lower() == "direct":
+        return BridgeClient(
+            host=os.environ.get("ANIL_BRIDGE_HOST", "127.0.0.1"),
+            port=int(os.environ.get("ANIL_AI_PORT", "4567")),
+        )
+
+    if mode.lower() == "auto":
+        default_url = os.environ.get("ANIL_SERVER_URL", "http://127.0.0.1:8000").rstrip("/")
+        try:
+            resp = httpx.get(f"{default_url}/health", timeout=0.4)
+            if resp.status_code == 200 and resp.json().get("ok") is True:
+                print(f"[Bridge] Conectado vía servidor local {default_url} (modo dashboard compartido)")
+                return HttpBridgeClient(base_url=default_url)
+        except Exception:
+            pass
+        return BridgeClient(
+            host=os.environ.get("ANIL_BRIDGE_HOST", "127.0.0.1"),
+            port=int(os.environ.get("ANIL_AI_PORT", "4567")),
+        )
+
+    print(f"[Bridge] Conectado vía servidor local {mode} (modo dashboard compartido)")
+    return HttpBridgeClient(base_url=mode)
+
+
 def build_default_agent(
     tactical_model: str = "gemini-3.5-flash-lite",
     planner_model: str = "gemini-4-hydrogen",
     dry_run: bool = False,
     state_file: Path = Path("agent_state.json"),
+    server_url: str = "auto",
 ) -> HierarchicalAgent:
     load_dotenv_if_present()
     if not os.environ.get("GEMINI_API_KEY"):
@@ -238,12 +267,9 @@ def build_default_agent(
     from google import genai
 
     genai_client = genai.Client()
-    bridge = BridgeClient(
-        host=os.environ.get("ANIL_BRIDGE_HOST", "127.0.0.1"),
-        port=int(os.environ.get("ANIL_AI_PORT", "4567")),
-    )
+    bridge = select_bridge_client(server_url=server_url)
     memory = AgentMemory.load(state_file)
-    toolbox = AgentToolbox(client=bridge, memory=memory, guide_search=GuideSearch())
+    toolbox = AgentToolbox(client=bridge, memory=memory, guide_search=GuideSearch())  # type: ignore[arg-type]
     return HierarchicalAgent(
         genai_client=genai_client,
         toolbox=toolbox,
@@ -263,6 +289,11 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--state-file", type=Path, default=Path("agent_state.json"))
     parser.add_argument("--turn-delay", type=float, default=0.4)
+    parser.add_argument(
+        "--server-url",
+        default="auto",
+        help="Bridge routing: 'auto' (use http://127.0.0.1:8000 if active), 'direct' (TCP 4567), or explicit URL.",
+    )
     args = parser.parse_args()
 
     agent = build_default_agent(
@@ -270,6 +301,7 @@ def main() -> None:
         planner_model=args.planner_model,
         dry_run=args.dry_run,
         state_file=args.state_file,
+        server_url=args.server_url,
     )
     agent.run(max_turns=args.max_turns, turn_delay=args.turn_delay)
 

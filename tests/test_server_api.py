@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
-from anil_bot.bridge_client import BridgeClient
+from anil_bot.agent.memory import AgentMemory
+from anil_bot.bridge_client import BridgeClient, HttpBridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.server import create_app
+from anil_bot.skills.basic import BasicSkills
 from tests.test_battle_skills import FakeBattleServer
 from tests.test_bridge_and_skills import FakeAnilGameServer
 
@@ -86,4 +90,71 @@ def test_server_battle_endpoints() -> None:
         assert srv.last_used_move == 2
     finally:
         bridge.close()
+        srv.stop()
+
+
+def test_dashboard_html_and_snapshot(tmp_path: Path) -> None:
+    srv = FakeAnilGameServer()
+    srv.start()
+    bridge = BridgeClient(port=srv.port, timeout=2.0)
+    state_path = tmp_path / "agent_state.json"
+    mem = AgentMemory(
+        current_goal="Curar a gato con Joy",
+        subgoals=["Hablar con Joy", "Salir a Ciudad Verde"],
+        turn_count=12,
+        stuck_counter=1,
+    )
+    mem.save(state_path)
+
+    app = create_app(
+        client=bridge,
+        guide_search=GuideSearch(pages=[]),
+        poll_interval=0.005,
+        state_file=state_path,
+    )
+    http = TestClient(app)
+    try:
+        r_html = http.get("/")
+        assert r_html.status_code == 200
+        assert '<meta name="color-scheme" content="light dark">' in r_html.text
+        assert "/dashboard/snapshot" in r_html.text
+
+        r_snap = http.get("/dashboard/snapshot", params={"radius": 10})
+        assert r_snap.status_code == 200
+        snap = r_snap.json()
+        assert snap["ok"] is True
+        assert "@" in snap["ascii_map"]
+        assert "north" in snap["frontiers"]
+        assert snap["agent"]["current_goal"] == "Curar a gato con Joy"
+        assert snap["agent"]["turn_count"] == 12
+    finally:
+        bridge.close()
+        srv.stop()
+
+
+def test_http_bridge_client_via_server() -> None:
+    srv = FakeAnilGameServer()
+    srv.start()
+    tcp_bridge = BridgeClient(port=srv.port, timeout=2.0)
+    app = create_app(client=tcp_bridge, guide_search=GuideSearch(pages=[]), poll_interval=0.005)
+    http = TestClient(app)
+    hub_client = HttpBridgeClient(http_client=http)
+    skills = BasicSkills(hub_client, poll_interval=0.005)  # type: ignore[arg-type]
+    try:
+        pong = hub_client.ping()
+        assert pong["pong"] is True
+        st = hub_client.get_state()
+        assert st.player is not None
+        assert st.player.map_name == "Pueblo Paleta"
+        grid = hub_client.get_map_grid(radius=6)
+        assert grid.grid_w == 6
+        assert hub_client.release_all()["released"] is True
+
+        walk = skills.walk_to(2, 2, max_steps=10)
+        assert walk.success is True
+        assert walk.state is not None
+        assert (walk.state.player.x, walk.state.player.y) == (2, 2)
+    finally:
+        hub_client.close()
+        tcp_bridge.close()
         srv.stop()

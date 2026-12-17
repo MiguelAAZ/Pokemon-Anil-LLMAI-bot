@@ -26,6 +26,7 @@ anil-server = "anil_bot.server:main"
 anil-mcp = "anil_bot.mcp_server:main"
 anil-extract-guides = "anil_bot.knowledge.guide_index:main"
 anil-agent = "anil_bot.agent.loop:main"
+anil-viewer = "anil_bot.viewer:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
