@@ -24,6 +24,7 @@ from anil_bot.models import (
     HoldButtonsRequest,
     InteractEventRequest,
     MapGrid,
+    MartBuyRequest,
     PressRequest,
     SelectChoiceRequest,
     SkillResult,
@@ -242,6 +243,20 @@ def create_app(
     def skill_select_choice(req: SelectChoiceRequest) -> SkillResult:
         try:
             return basic.select_choice(req.index)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/mart/buy", response_model=SkillResult)
+    def skill_mart_buy(req: MartBuyRequest) -> SkillResult:
+        try:
+            return basic.mart_buy(req.item_index, quantity=req.quantity)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/mart/exit", response_model=SkillResult)
+    def skill_mart_exit() -> SkillResult:
+        try:
+            return basic.mart_exit()
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

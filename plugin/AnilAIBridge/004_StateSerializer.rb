@@ -16,6 +16,19 @@ module AnilAIBridge
   ].freeze
 
   def self.detect_mode
+    modal = respond_to?(:current_modal) ? current_modal : nil
+    if modal
+      case modal[:type]
+      when "choice"
+        return "choice"
+      when "dialogue"
+        return "dialogue"
+      when "item_popup"
+        return "item_popup"
+      when "mart_buy", "mart_quantity"
+        return "mart"
+      end
+    end
     return "choice" if @active_choices
     return "dialogue" if @active_message
     scene_name = $scene ? $scene.class.name : ""
@@ -168,6 +181,14 @@ module AnilAIBridge
     mode = detect_mode
     scene_name = $scene ? $scene.class.name : nil
     battle_info = respond_to?(:serialize_battle) ? serialize_battle : nil
+    modal = respond_to?(:current_modal) ? current_modal : nil
+    dlg_text = @active_message
+    dlg_choices = @active_choices
+    if modal
+      dlg_text ||= modal[:text]
+      dlg_choices ||= modal[:choices]
+    end
+    mart_info = respond_to?(:serialize_mart) ? serialize_mart : nil
     {
       "bridge_version" => VERSION,
       "frame"          => (Graphics.respond_to?(:frame_count) ? Graphics.frame_count.to_i : 0),
@@ -177,13 +198,14 @@ module AnilAIBridge
       "party"          => serialize_party,
       "bag"            => serialize_bag_summary,
       "dialogue"       => {
-        "active"  => !@active_message.nil?,
-        "text"    => @active_message,
-        "choices" => @active_choices,
+        "active"  => (!dlg_text.nil? || !dlg_choices.nil?),
+        "text"    => dlg_text,
+        "choices" => dlg_choices,
         "recent"  => @recent_messages.last(5)
       },
       "nearby_events"  => serialize_nearby_events(12),
-      "battle"         => battle_info
+      "battle"         => battle_info,
+      "mart"           => mart_info
     }
   end
 

@@ -127,6 +127,25 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "mart_buy",
+        "description": "Buy quantity units of item_index from the currently open Poké Mart buy list.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_index": {"type": "integer", "description": "0-based index in mart.stock."},
+                "quantity": {"type": "integer", "description": "Units to buy (default 1)."},
+            },
+            "required": ["item_index"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "mart_exit",
+        "description": "Exit the Poké Mart menu and clerk dialog cleanly back to overworld.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
         "name": "press_button",
         "description": "Press a raw button (USE, BACK, UP, DOWN, LEFT, RIGHT, ACTION, SPECIAL, AUX1, AUX2).",
         "parameters": {
@@ -256,6 +275,7 @@ class AgentToolbox:
                 "badges": state.player.badges,
                 "level_cap": state.player.level_cap,
                 "money": state.player.money,
+                "in_event": state.player.in_event,
             }
         if state.dialogue.active or state.dialogue.choices:
             payload["dialogue"] = {
@@ -296,6 +316,8 @@ class AgentToolbox:
             ]
         if state.battle is not None:
             payload["battle"] = state.battle.model_dump()
+        if state.mart is not None:
+            payload["mart"] = state.mart.model_dump()
         return payload
 
     def execute(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -419,6 +441,12 @@ class AgentToolbox:
             if name == "select_choice":
                 res = self.basic.select_choice(int(args["index"]))
                 return {"success": res.success, "reason": res.reason, "data": res.data}
+            if name == "mart_buy":
+                res = self.basic.mart_buy(int(args["item_index"]), quantity=int(args.get("quantity", 1)))
+                return {"success": res.success, "reason": res.reason, "data": res.data}
+            if name == "mart_exit":
+                res = self.basic.mart_exit()
+                return {"success": res.success, "reason": res.reason}
             if name == "press_button":
                 res = self.basic.press_button(str(args["button"]), frames=int(args.get("frames", 4)))
                 return {"success": res.success, "reason": res.reason, "data": res.data}

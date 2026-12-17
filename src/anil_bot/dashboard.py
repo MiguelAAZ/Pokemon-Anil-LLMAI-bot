@@ -469,6 +469,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div id="battleSummary"></div>
       </div>
 
+      <div id="martCard" class="card" style="display:none">
+        <h2>
+          <span>Tienda Pokémon</span>
+          <span id="martPhase" class="muted">-</span>
+        </h2>
+        <div id="martSummary" class="muted"></div>
+      </div>
+
       <div class="card">
         <h2>Equipo Pokémon</h2>
         <div id="partyBox" class="muted">Sin Pokémon en el equipo</div>
@@ -506,6 +514,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const battleCard = document.getElementById("battleCard");
     const battlePhase = document.getElementById("battlePhase");
     const battleSummary = document.getElementById("battleSummary");
+    const martCard = document.getElementById("martCard");
+    const martPhase = document.getElementById("martPhase");
+    const martSummary = document.getElementById("martSummary");
     const partyBox = document.getElementById("partyBox");
     const dialogueBox = document.getElementById("dialogueBox");
     const dialogueLogBox = document.getElementById("dialogueLogBox");
@@ -754,6 +765,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       } else {
         battleCard.style.display = "none";
+      }
+
+      if (st.mart) {
+        martCard.style.display = "block";
+        martPhase.textContent = `${st.mart.phase} ($${st.mart.money ?? 0})`;
+        martSummary.textContent = "";
+        if (st.mart.text) {
+          const d = document.createElement("div");
+          d.textContent = st.mart.text;
+          martSummary.appendChild(d);
+        }
+        if (Array.isArray(st.mart.stock) && st.mart.stock.length > 0) {
+          const ul = document.createElement("ul");
+          ul.className = "clean";
+          st.mart.stock.forEach((it) => {
+            const li = document.createElement("li");
+            const mark = it.index === st.mart.cursor_index ? "> " : "  ";
+            li.textContent = `${mark}[${it.index}] ${it.name} — $${it.price}`;
+            ul.appendChild(li);
+          });
+          martSummary.appendChild(ul);
+        }
+      } else {
+        martCard.style.display = "none";
       }
 
       const dlg = st.dialogue || {};

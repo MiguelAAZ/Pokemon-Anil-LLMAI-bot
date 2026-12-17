@@ -419,7 +419,7 @@ class BasicSkills:
                 },
             )
 
-        if state.mode != "dialogue":
+        if state.mode not in ("dialogue", "item_popup"):
             return SkillResult(
                 success=True,
                 reason="no_active_dialogue",
@@ -428,7 +428,7 @@ class BasicSkills:
             )
 
         presses = 0
-        while state.mode == "dialogue" and presses < max_presses:
+        while state.mode in ("dialogue", "item_popup") and presses < max_presses:
             self.client.press_button("USE", frames=4)
             presses += 1
             time.sleep(self.poll_interval * 4)
@@ -439,7 +439,7 @@ class BasicSkills:
         if state.mode == "choice":
             reason = "reached_choice"
             ok = True
-        elif state.mode != "dialogue":
+        elif state.mode not in ("dialogue", "item_popup"):
             reason = "dialogue_finished"
             ok = True
         else:
@@ -481,12 +481,131 @@ class BasicSkills:
             time.sleep(self.poll_interval * 3)
 
         self.client.press_button("USE", frames=4)
+        presses = 1
         time.sleep(self.poll_interval * 4)
         after = self.client.get_state()
+
+        # Retry USE up to 2 times if letter-by-letter text absorbed the first confirmation (e.g. PokeMart pbConfirm)
+        retries = 0
+        while (
+            retries < 2
+            and after.mode == "choice"
+            and after.dialogue.choices is not None
+            and after.dialogue.choices.commands == choices.commands
+        ):
+            self.client.press_button("USE", frames=4)
+            presses += 1
+            retries += 1
+            time.sleep(self.poll_interval * 4)
+            after = self.client.get_state()
+
         return SkillResult(
             success=True,
             reason="choice_selected",
-            steps_taken=abs(delta) + 1,
+            steps_taken=abs(delta) + presses,
             state=after,
             data={"selected_index": index, "selected_label": choices.commands[index]},
+        )
+
+    def mart_buy(self, item_index: int, quantity: int = 1) -> SkillResult:
+        state = self.client.get_state()
+        if state.mode != "mart" or state.mart is None or state.mart.phase != "buy_list":
+            return SkillResult(
+                success=False,
+                reason=f"not_in_mart_buy_list_{state.mode}",
+                state=state,
+            )
+        if state.mart.stock and item_index >= len(state.mart.stock):
+            return SkillResult(
+                success=False,
+                reason="mart_item_index_out_of_range",
+                state=state,
+                data={"item_index": item_index, "stock_len": len(state.mart.stock)},
+            )
+
+        steps_taken = 0
+        delta = item_index - state.mart.cursor_index
+        nav_btn = "DOWN" if delta > 0 else "UP"
+        for _ in range(abs(delta)):
+            self.client.press_button(nav_btn, frames=2)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 3)
+
+        self.client.press_button("USE", frames=4)
+        steps_taken += 1
+        time.sleep(self.poll_interval * 5)
+        cur = self.client.get_state()
+
+        if cur.mode == "mart" and cur.mart and cur.mart.phase == "quantity":
+            target_qty = max(1, quantity)
+            if cur.mart.max_quantity and cur.mart.max_quantity > 0:
+                target_qty = min(target_qty, cur.mart.max_quantity)
+            rem = target_qty - 1
+            while rem >= 10:
+                self.client.press_button("RIGHT", frames=2)
+                steps_taken += 1
+                rem -= 10
+                time.sleep(self.poll_interval * 2)
+            for _ in range(rem):
+                self.client.press_button("UP", frames=2)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 2)
+            self.client.press_button("USE", frames=4)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 5)
+            cur = self.client.get_state()
+
+        if cur.mode == "choice" and cur.dialogue.choices:
+            sel = self.select_choice(0)
+            steps_taken += sel.steps_taken
+            cur = sel.state or self.client.get_state()
+
+        if cur.mode in ("dialogue", "item_popup"):
+            dlg = self.advance_dialogue(max_presses=10)
+            steps_taken += dlg.steps_taken
+            cur = dlg.state or self.client.get_state()
+
+        return SkillResult(
+            success=True,
+            reason="mart_bought",
+            steps_taken=steps_taken,
+            state=cur,
+            data={"item_index": item_index, "quantity": quantity},
+        )
+
+    def mart_exit(self, max_steps: int = 10) -> SkillResult:
+        state = self.client.get_state()
+        steps_taken = 0
+        for _ in range(max_steps):
+            if state.mode == "overworld":
+                return SkillResult(
+                    success=True,
+                    reason="mart_exited",
+                    steps_taken=steps_taken,
+                    state=state,
+                )
+            if state.mode in ("dialogue", "item_popup"):
+                dlg = self.advance_dialogue(max_presses=10)
+                steps_taken += dlg.steps_taken
+                state = dlg.state or self.client.get_state()
+                continue
+            if state.mode == "choice" and state.dialogue.choices:
+                last_idx = max(0, len(state.dialogue.choices.commands) - 1)
+                sel = self.select_choice(last_idx)
+                steps_taken += sel.steps_taken
+                state = sel.state or self.client.get_state()
+                continue
+            if state.mode == "mart":
+                self.client.press_button("BACK", frames=4)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 5)
+                state = self.client.get_state()
+                continue
+            break
+
+        return SkillResult(
+            success=(state.mode == "overworld"),
+            reason="mart_exited" if state.mode == "overworld" else f"still_in_mode_{state.mode}",
+            steps_taken=steps_taken,
+            state=state,
         )

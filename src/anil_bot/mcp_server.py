@@ -84,6 +84,16 @@ def create_mcp_server():
         return basic.select_choice(index).model_dump()
 
     @mcp.tool()
+    def mart_buy(item_index: int, quantity: int = 1) -> dict[str, Any]:
+        """Buy quantity units of item_index from the open Poké Mart buy list."""
+        return basic.mart_buy(item_index, quantity=quantity).model_dump()
+
+    @mcp.tool()
+    def mart_exit() -> dict[str, Any]:
+        """Exit the Poké Mart / clerk dialog back to overworld."""
+        return basic.mart_exit().model_dump()
+
+    @mcp.tool()
     def battle_status() -> dict[str, Any]:
         """Get active battle state enriched with type effectiveness and STAB."""
         return battle.battle_status().model_dump()

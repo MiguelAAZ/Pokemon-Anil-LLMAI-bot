@@ -104,6 +104,23 @@ class ChoiceMenu(BaseModel):
     cancel: int = 0
 
 
+class MartItemSummary(BaseModel):
+    index: int
+    id: str
+    name: str
+    price: int = 0
+
+
+class MartState(BaseModel):
+    phase: str = "buy_list"
+    cursor_index: int = 0
+    money: int = 0
+    stock: list[MartItemSummary] = Field(default_factory=list)
+    text: str | None = None
+    item: str | None = None
+    max_quantity: int | None = None
+
+
 class DialogueState(BaseModel):
     active: bool = False
     text: str | None = None
@@ -150,6 +167,7 @@ class GameState(BaseModel):
     dialogue: DialogueState = Field(default_factory=DialogueState)
     nearby_events: list[EventSummary] = Field(default_factory=list)
     battle: BattleState | None = None
+    mart: MartState | None = None
 
 
 class MapGrid(BaseModel):
@@ -235,3 +253,8 @@ class BattleWaitMenuRequest(BaseModel):
 class AgentHintRequest(BaseModel):
     hint: str = Field(min_length=1, max_length=400)
     reset_goal: bool = True
+
+
+class MartBuyRequest(BaseModel):
+    item_index: int = Field(ge=0)
+    quantity: int = Field(default=1, ge=1, le=99)

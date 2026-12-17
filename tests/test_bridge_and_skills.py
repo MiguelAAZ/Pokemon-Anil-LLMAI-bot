@@ -65,7 +65,7 @@ class FakeAnilGameServer:
         return {2: "down", 4: "left", 6: "right", 8: "up"}[self.direction]
 
     def _state_payload(self) -> dict[str, Any]:
-        active_text = self.dialogue_queue[0] if self.mode in ("dialogue", "choice") and self.dialogue_queue else None
+        active_text = self.dialogue_queue[0] if self.mode in ("dialogue", "choice", "item_popup") and self.dialogue_queue else None
         return {
             "bridge_version": "0.1.0",
             "frame": 100,
@@ -82,11 +82,11 @@ class FakeAnilGameServer:
                 "money": 3000,
                 "badges": 0,
                 "level_cap": 15,
-                "in_event": self.mode in ("dialogue", "choice"),
+                "in_event": self.mode in ("dialogue", "choice", "item_popup"),
             },
             "party": [],
             "dialogue": {
-                "active": self.mode in ("dialogue", "choice"),
+                "active": self.mode in ("dialogue", "choice", "item_popup"),
                 "text": active_text,
                 "choices": self.active_choices if self.mode == "choice" else None,
                 "recent": [],
@@ -432,6 +432,161 @@ def test_interact_event_over_counter() -> None:
         assert res.state is not None
         assert res.state.mode == "dialogue"
         assert res.state.dialogue.text == "¡Bienvenida al Centro Pokémon!"
+    finally:
+        client.close()
+        srv.stop()
+
+
+def test_advance_dialogue_dismisses_item_popup() -> None:
+    srv = FakeAnilGameServer()
+    srv.mode = "item_popup"
+    srv.dialogue_queue = ["Pokémuñeco: Un muñeco que atrae a los Pokémon."]
+    orig_handle = srv._handle_button
+
+    def handle_popup(button: str, frames: int) -> None:
+        if srv.mode == "item_popup" and button in ("USE", "C", "BACK", "B"):
+            srv.dialogue_queue.clear()
+            srv.mode = "overworld"
+            return
+        orig_handle(button, frames)
+
+    srv._handle_button = handle_popup  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BasicSkills(client, poll_interval=0.005)
+    try:
+        res = skills.advance_dialogue(max_presses=5)
+        assert res.success is True
+        assert res.reason == "dialogue_finished"
+        assert "Pokémuñeco" in res.data["texts"][0]
+        assert res.state is not None
+        assert res.state.mode == "overworld"
+    finally:
+        client.close()
+        srv.stop()
+
+
+def test_select_choice_retries_when_text_still_busy() -> None:
+    srv = FakeAnilGameServer()
+    srv.mode = "choice"
+    srv.dialogue_queue = ["¿Así que quieres 5 Poké Balls? Serán $1000."]
+    srv.active_choices = {"commands": ["Sí", "No"], "default": 0, "cancel": 2}
+    busy = {"first_use_absorbed": False}
+    orig_handle = srv._handle_button
+
+    def handle_busy_choice(button: str, frames: int) -> None:
+        if srv.mode == "choice" and button in ("USE", "C") and not busy["first_use_absorbed"]:
+            busy["first_use_absorbed"] = True
+            return
+        orig_handle(button, frames)
+
+    srv._handle_button = handle_busy_choice  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BasicSkills(client, poll_interval=0.005)
+    try:
+        res = skills.select_choice(0)
+        assert res.success is True
+        assert busy["first_use_absorbed"] is True
+        assert srv.selected_choice_index == 0
+        assert res.state is not None
+        assert res.state.mode == "overworld"
+    finally:
+        client.close()
+        srv.stop()
+
+
+def test_mart_buy_and_mart_exit() -> None:
+    srv = FakeAnilGameServer()
+    srv.mode = "mart"
+    mart_state: dict[str, Any] = {
+        "phase": "buy_list",
+        "cursor_index": 0,
+        "money": 3000,
+        "stock": [
+            {"index": 0, "id": "POKEBALL", "name": "Poké Ball", "price": 200},
+            {"index": 1, "id": "POTION", "name": "Poción", "price": 300},
+        ],
+        "text": None,
+        "item": None,
+        "max_quantity": None,
+        "qty_cursor": 1,
+        "bought": [],
+    }
+    orig_state = srv._state_payload
+    orig_handle = srv._handle_button
+
+    def state_with_mart() -> dict[str, Any]:
+        payload = orig_state()
+        if srv.mode == "mart":
+            payload["mart"] = {
+                "phase": mart_state["phase"],
+                "cursor_index": mart_state["cursor_index"],
+                "money": mart_state["money"],
+                "stock": mart_state["stock"] if mart_state["phase"] == "buy_list" else [],
+                "text": mart_state["text"],
+                "item": mart_state["item"],
+                "max_quantity": mart_state["max_quantity"],
+            }
+        return payload
+
+    def handle_mart(button: str, frames: int) -> None:
+        if srv.mode == "mart":
+            if mart_state["phase"] == "buy_list":
+                if button == "DOWN":
+                    mart_state["cursor_index"] = min(1, mart_state["cursor_index"] + 1)
+                elif button == "UP":
+                    mart_state["cursor_index"] = max(0, mart_state["cursor_index"] - 1)
+                elif button in ("USE", "C"):
+                    itm = mart_state["stock"][mart_state["cursor_index"]]
+                    mart_state["phase"] = "quantity"
+                    mart_state["item"] = itm["id"]
+                    mart_state["max_quantity"] = 10
+                    mart_state["qty_cursor"] = 1
+                elif button in ("BACK", "B"):
+                    srv.mode = "dialogue"
+                    srv.dialogue_queue = ["¿Puedo ayudarte en algo más?"]
+                    srv.active_choices = {"commands": ["Comprar", "Vender", "Salir"], "default": 0, "cancel": 3}
+                return
+            if mart_state["phase"] == "quantity":
+                if button == "UP":
+                    mart_state["qty_cursor"] = min(10, mart_state["qty_cursor"] + 1)
+                elif button in ("USE", "C"):
+                    srv.mode = "choice"
+                    srv.dialogue_queue = [f"¿Quieres {mart_state['qty_cursor']}?"]
+                    srv.active_choices = {"commands": ["Sí", "No"], "default": 0, "cancel": 2}
+                return
+        if srv.mode == "choice" and mart_state["item"] is not None:
+            if button in ("USE", "C") and srv.choice_cursor == 0:
+                mart_state["bought"].append((mart_state["item"], mart_state["qty_cursor"]))
+                mart_state["item"] = None
+                srv.active_choices = None
+                srv.mode = "dialogue"
+                srv.dialogue_queue = ["¡Aquí tienes! ¡Muchas gracias!"]
+                return
+        if srv.mode == "dialogue" and srv.dialogue_queue == ["¡Aquí tienes! ¡Muchas gracias!"] and button in ("USE", "C"):
+            srv.dialogue_queue.clear()
+            srv.mode = "mart"
+            mart_state["phase"] = "buy_list"
+            return
+        orig_handle(button, frames)
+
+    srv._state_payload = state_with_mart  # type: ignore[method-assign]
+    srv._handle_button = handle_mart  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BasicSkills(client, poll_interval=0.005)
+    try:
+        buy_res = skills.mart_buy(item_index=1, quantity=3)
+        assert buy_res.success is True
+        assert mart_state["bought"] == [("POTION", 3)]
+        assert buy_res.state is not None
+        assert buy_res.state.mode == "mart"
+
+        exit_res = skills.mart_exit()
+        assert exit_res.success is True
+        assert exit_res.state is not None
+        assert exit_res.state.mode == "overworld"
     finally:
         client.close()
         srv.stop()

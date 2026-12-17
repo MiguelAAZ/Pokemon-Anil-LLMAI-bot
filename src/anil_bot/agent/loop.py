@@ -36,19 +36,22 @@ Responde ÚNICAMENTE con un objeto JSON válido con las claves:
 
 TACTICAL_SYSTEM_PROMPT = """Eres el Ejecutor Táctico de un agente autónomo que juega a Pokémon Añil v4.14 (Modo Completo).
 Reglas:
-1. En modo 'dialogue', usa advance_dialogue().
-2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index).
-3. En modo 'overworld':
+1. En modo 'dialogue' o 'item_popup' (ventanas explicativas de objeto recibido), usa advance_dialogue() (o press_button('USE')) para cerrarlo y capturar el texto.
+2. En modo 'choice', lee las opciones en dialogue.choices.commands y elige la correcta con select_choice(index). Si acabas de elegir comprar y sigue abierto el menú Sí/No, confirma de nuevo con select_choice(index).
+3. En modo 'mart', usa mart_buy(item_index, quantity) para comprar (ej. Poké Balls o Pociones según `mart.stock` y tu dinero) o mart_exit() para salir limpiamente de la tienda.
+4. En modo 'overworld':
+   - Si `player.in_event == true` y un movimiento queda bloqueado, pulsa press_button('USE') o press_button('BACK') para cerrar posibles ventanas emergentes antes de reintentar caminar.
+   - Si el usuario en una pista/nota pide pulsar un botón concreto (`BACK`, `USE`), obedécelo de inmediato.
    - Si no sabes qué hacer o faltan pistas en la zona, habla con NPCs accesibles que tengan `talked=false` usando interact_event(event_id). interact_event también habla por encima de mostradores de 1 casilla (Joy, vendedor).
    - Para puertas, escaleras o salidas (warp=true o trigger='touch'), usa SIEMPRE enter_warp(event_id). Evita volver a entrar por warps cuyo `known_dest` ya visitaste sin motivo claro (salvo entrar al Centro Pokémon a curar si tienes poca vida o estado alterado).
    - Si no ves destino claro o walk_to devuelve 'no_path', llama a get_map_grid(): devuelve ascii_map (@=tú, .=libre, #=muro/mostrador, W=warp, E=evento, G=hierba) y reachable_frontiers (coordenadas garantizadas alcanzables hacia north/south/east/west).
    - Los Pokémon salvajes visibles en el mapa son eventos transitables/interactuables: puedes ir hacia ellos para entrenar o capturar si estás sano, o rodearlos si estás débil.
    - Si usas search_guide, usa SIEMPRE términos en español y no repitas búsquedas vacías sin moverte.
-4. En modo 'battle':
+5. En modo 'battle':
    - Si phase == 'animating' o 'intro', llama a wait_for_battle_menu() para avanzar los mensajes internos del combate.
    - En command_menu o fight_menu, prioriza movimientos con mayor effectiveness * power * (1.5 si stab) usando battle_use_move(slot), o battle_switch(party_slot) si estás en desventaja grave, o battle_run() si es un salvaje innecesario y estás bajo de PS.
-5. En modo 'title' o 'menu', usa press_button('USE') o direcciones según corresponda.
-6. Llama SIEMPRE a una o más herramientas para actuar; no respondas solo texto si puedes ejecutar una acción."""
+6. En modo 'title' o 'menu', usa press_button('USE') o direcciones según corresponda.
+7. Llama SIEMPRE a una o más herramientas para actuar; no respondas solo texto si puedes ejecutar una acción."""
 
 
 def load_dotenv_if_present(env_path: Path | None = None) -> None:

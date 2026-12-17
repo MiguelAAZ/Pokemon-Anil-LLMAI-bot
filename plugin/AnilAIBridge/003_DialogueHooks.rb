@@ -29,6 +29,7 @@ module AnilAIBridge
     s.gsub!(/\\sign\[([^\]]*)\]/i, '\1')
     s.gsub!(/\\(?:c|c2|f|ff|ts|me|se|wt|wtnp|ch|w|l|v)\[[^\]]*\]/i, "")
     s.gsub!(/\\[0-9a-f]{8}/i, "")
+    s.gsub!(/<icon=[^>]*>/i, "")
     s.gsub!(/<\/?(?:b|i|u|ac|ar|al|outln|outln2|fs|fn|o|r|c2?|c3?)(?:=[^>]*)?>/i, "")
     s.gsub!(/\\(?:b|r|pg|pog|g|cn|pt|wd|wm|op|cl|wu|sh|\.|\\|\||\!|\^)/i, "")
     s.gsub!(/[\x00-\x08\x0B\x0C\x0E-\x1F]/, "")
