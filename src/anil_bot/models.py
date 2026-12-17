@@ -121,6 +121,8 @@ class EventSummary(BaseModel):
     through: bool = False
     is_warp: bool = False
     target_map_id: int | None = None
+    has_graphic: bool = True
+    has_commands: bool = True
 
 
 class PlayerState(BaseModel):
@@ -196,6 +198,11 @@ class WalkToRequest(BaseModel):
 
 
 class InteractEventRequest(BaseModel):
+    event_id: int
+    max_steps: int = Field(default=40, ge=1, le=200)
+
+
+class EnterWarpRequest(BaseModel):
     event_id: int
     max_steps: int = Field(default=40, ge=1, le=200)
 

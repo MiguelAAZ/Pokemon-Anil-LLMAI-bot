@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+from collections import deque
 
 from anil_bot.models import MapGrid
 
@@ -49,6 +50,92 @@ def solid_event_tiles(
         if not ev.through and not ev.is_warp:
             blocked.add((ev.x, ev.y))
     return blocked
+
+
+def compute_reachable(
+    grid: MapGrid,
+    start: tuple[int, int],
+    blocked: set[tuple[int, int]] | None = None,
+) -> tuple[set[tuple[int, int]], dict[str, list[int]]]:
+    """Run BFS from start across MapGrid passability bitmasks.
+
+    Returns (reachable_tiles, frontiers_dict).
+    """
+    if not _in_grid(grid, start[0], start[1]):
+        return set(), {}
+
+    blocked_tiles = blocked or set()
+    visited: set[tuple[int, int]] = {start}
+    queue: deque[tuple[int, int]] = deque([start])
+
+    while queue:
+        cx, cy = queue.popleft()
+        mask = _pass_mask(grid, cx, cy)
+        for _dir_name, dx, dy, bit in DIRECTIONS:
+            if (mask & bit) == 0:
+                continue
+            nx, ny = cx + dx, cy + dy
+            nxt = (nx, ny)
+            if not _in_grid(grid, nx, ny) or nxt in visited or nxt in blocked_tiles:
+                continue
+            visited.add(nxt)
+            queue.append(nxt)
+
+    north = min(visited, key=lambda p: (p[1], abs(p[0] - start[0])))
+    south = max(visited, key=lambda p: (p[1], -abs(p[0] - start[0])))
+    west = min(visited, key=lambda p: (p[0], abs(p[1] - start[1])))
+    east = max(visited, key=lambda p: (p[0], -abs(p[1] - start[1])))
+    frontiers = {
+        "north": [north[0], north[1]],
+        "south": [south[0], south[1]],
+        "west": [west[0], west[1]],
+        "east": [east[0], east[1]],
+    }
+    return visited, frontiers
+
+
+def render_ascii_map(grid: MapGrid) -> str:
+    """Render a compact ASCII map of the MapGrid window with coordinate headers."""
+    end_x = grid.origin_x + grid.grid_w - 1
+    end_y = grid.origin_y + grid.grid_h - 1
+    ev_by_pos: dict[tuple[int, int], tuple[bool, bool]] = {}
+    for ev in grid.events:
+        prev = ev_by_pos.get((ev.x, ev.y))
+        is_warp = ev.is_warp or (prev[0] if prev else False)
+        ev_by_pos[(ev.x, ev.y)] = (is_warp, True)
+
+    lines: list[str] = [
+        f"x={grid.origin_x}..{end_x}, y={grid.origin_y}..{end_y}",
+        "    " + "".join(str(x % 10) for x in range(grid.origin_x, end_x + 1)),
+    ]
+    for ry in range(grid.grid_h):
+        y = grid.origin_y + ry
+        row_chars: list[str] = []
+        for rx in range(grid.grid_w):
+            x = grid.origin_x + rx
+            if (x, y) == (grid.player_x, grid.player_y):
+                row_chars.append("@")
+                continue
+            ev_info = ev_by_pos.get((x, y))
+            if ev_info is not None:
+                row_chars.append("W" if ev_info[0] else "E")
+                continue
+            terr = None
+            if ry < len(grid.terrain) and rx < len(grid.terrain[ry]):
+                terr = grid.terrain[ry][rx]
+            if terr in ("Grass", "TallGrass"):
+                row_chars.append("G")
+                continue
+            if terr in ("Water", "StillWater", "DeepWater", "Waterfall"):
+                row_chars.append("~")
+                continue
+            if terr == "Ledge":
+                row_chars.append("L")
+                continue
+            mask = grid.passable[ry][rx]
+            row_chars.append("." if mask > 0 else "#")
+        lines.append(f"{y:3d} {''.join(row_chars)}")
+    return "\n".join(lines)
 
 
 def find_path(
@@ -118,8 +205,9 @@ def find_path_adjacent(
     start: tuple[int, int],
     target: tuple[int, int],
     blocked: set[tuple[int, int]] | None = None,
+    allow_counter: bool = True,
 ) -> tuple[list[str], str] | None:
-    """Find the shortest path to any tile orthogonally adjacent to target.
+    """Find the shortest path to a tile adjacent to target (or across a 1-tile counter).
 
     Returns (steps, face_direction_towards_target), or None if unreachable.
     """
@@ -136,6 +224,19 @@ def find_path_adjacent(
         if path is not None:
             face_dir = OPPOSITE_DIR[dir_name]
             candidates.append((path, face_dir))
+
+    if not candidates and allow_counter:
+        for dir_name, dx, dy, _bit in DIRECTIONS:
+            mid = (target[0] + dx, target[1] + dy)
+            adj = (target[0] + 2 * dx, target[1] + 2 * dy)
+            if not _in_grid(grid, mid[0], mid[1]) or not _in_grid(grid, adj[0], adj[1]):
+                continue
+            if adj != start and adj in blocked_tiles:
+                continue
+            path = find_path(grid, start, adj, blocked=blocked_tiles)
+            if path is not None:
+                face_dir = OPPOSITE_DIR[dir_name]
+                candidates.append((path, face_dir))
 
     if not candidates:
         return None

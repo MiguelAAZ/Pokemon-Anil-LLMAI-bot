@@ -100,6 +100,9 @@ module AnilAIBridge
   end
 
   def self.serialize_battle
+    if @current_battle && !($game_temp&.in_battle) && defined?(Scene_Map) && $scene.is_a?(Scene_Map)
+      clear_battle
+    end
     if @current_battle.nil?
       return nil unless detect_mode == "battle"
       return {

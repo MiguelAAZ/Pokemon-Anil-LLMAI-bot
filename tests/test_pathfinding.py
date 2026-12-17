@@ -4,8 +4,10 @@ from anil_bot.pathfinding import (
     BIT_LEFT,
     BIT_RIGHT,
     BIT_UP,
+    compute_reachable,
     find_path,
     find_path_adjacent,
+    render_ascii_map,
     solid_event_tiles,
 )
 
@@ -91,3 +93,61 @@ def test_unreachable_goal_returns_none() -> None:
     grid.passable[2][0] &= ~BIT_RIGHT
 
     assert find_path(grid, (0, 0), (2, 0)) is None
+
+
+def test_render_ascii_map_and_frontiers() -> None:
+    warp = EventSummary(id=1, name="Salida", x=2, y=3, is_warp=True, target_map_id=4)
+    npc = EventSummary(id=2, name="Oak", x=1, y=1, is_warp=False)
+    grid = make_grid(4, 4, events=[warp, npc])
+    grid.player_x = 0
+    grid.player_y = 1
+    grid.passable[0][0] = 0
+    grid.passable[0][1] &= ~BIT_LEFT
+    grid.passable[1][0] &= ~BIT_UP
+    grid.terrain = [[None for _ in range(4)] for _ in range(4)]
+    grid.terrain[2][3] = "TallGrass"
+
+    ascii_map = render_ascii_map(grid)
+    assert "@" in ascii_map
+    assert "W" in ascii_map
+    assert "E" in ascii_map
+    assert "G" in ascii_map
+    assert "#" in ascii_map
+
+    reachable, frontiers = compute_reachable(grid, (0, 1))
+    assert (0, 0) not in reachable
+    assert frontiers["east"][0] == 3
+    assert frontiers["south"][1] == 3
+
+
+def test_find_path_adjacent_over_counter() -> None:
+    # Joy at (10, 6), solid counter at (10, 7), player at (10, 16)
+    passable = [[ALL_DIRS for _ in range(21)] for _ in range(18)]
+    # Block counter row y=7 completely and Joy tile (10, 6)
+    for x in range(21):
+        passable[7][x] = 0
+        passable[6][x] &= ~BIT_DOWN
+        passable[8][x] &= ~BIT_UP
+    passable[6][10] = 0
+
+    joy = EventSummary(id=6, name="Joy", x=10, y=6, through=False, is_warp=False)
+    grid = MapGrid(
+        map_id=31,
+        map_name="Centro Pokémon",
+        width=21,
+        height=18,
+        origin_x=0,
+        origin_y=0,
+        grid_w=21,
+        grid_h=18,
+        player_x=10,
+        player_y=16,
+        passable=passable,
+        events=[joy],
+    )
+    res = find_path_adjacent(grid, (10, 16), (10, 6), blocked={(10, 6)}, allow_counter=True)
+    assert res is not None
+    steps, face_dir = res
+    assert face_dir == "UP"
+    assert len(steps) == 8  # (10, 16) -> (10, 8)
+    assert all(s == "UP" for s in steps)

@@ -97,6 +97,6 @@ class AgentMemory(BaseModel):
         clean = note.strip()
         if not clean:
             return
-        self.notes.append(clean[:240])
+        self.notes.append(clean[:400])
         if len(self.notes) > 15:
             self.notes = self.notes[-15:]

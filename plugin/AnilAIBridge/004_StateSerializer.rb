@@ -79,7 +79,9 @@ module AnilAIBridge
       "trigger"       => (ev.trigger.to_i rescue 0),
       "through"       => (!!ev.through rescue false),
       "is_warp"       => is_warp,
-      "target_map_id" => target_map_id
+      "target_map_id" => target_map_id,
+      "has_graphic"   => ((!ev.character_name.to_s.empty? || ev.tile_id.to_i > 0) rescue true),
+      "has_commands"  => (list.is_a?(Array) && list.length > 1)
     }
   end
 

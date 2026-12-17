@@ -8,6 +8,7 @@ from anil_bot.bridge_client import BridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.knowledge.type_chart import TypeChart
 from anil_bot.models import GameState
+from anil_bot.pathfinding import compute_reachable, find_path_adjacent, render_ascii_map
 from anil_bot.skills.basic import BasicSkills
 from anil_bot.skills.battle import BattleSkills
 
@@ -78,11 +79,24 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "interact_event",
-        "description": "Walk adjacent to an event/NPC/door by event_id, face it, and press USE.",
+        "description": "Walk adjacent to an event/NPC by event_id (also works over 1-tile counters like Nurse Joy), face it, and press USE.",
         "parameters": {
             "type": "object",
             "properties": {
                 "event_id": {"type": "integer", "description": "Event ID from nearby_events or map grid."},
+                "max_steps": {"type": "integer", "description": "Max steps (default 40)."},
+            },
+            "required": ["event_id"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "enter_warp",
+        "description": "Enter a door, exit mat, stairs, or map transition event (warp=true or trigger='touch').",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "integer", "description": "Warp/door event ID from nearby_events or map grid."},
                 "max_steps": {"type": "integer", "description": "Max steps (default 40)."},
             },
             "required": ["event_id"],
@@ -267,6 +281,8 @@ class AgentToolbox:
                     "y": e.y,
                     "warp": e.is_warp,
                     "to_map": e.target_map_id,
+                    "trigger": "touch" if e.trigger in (1, 2) else "action",
+                    "active": e.has_commands,
                 }
                 for e in state.nearby_events[:15]
             ]
@@ -282,6 +298,32 @@ class AgentToolbox:
             if name == "get_map_grid":
                 radius = int(args.get("radius", 15))
                 grid = self.bridge.get_map_grid(radius=radius)
+                reachable_set, frontiers = compute_reachable(grid, (grid.player_x, grid.player_y))
+                events_out = []
+                for e in grid.events[:30]:
+                    is_reach = (e.x, e.y) in reachable_set or (
+                        find_path_adjacent(
+                            grid,
+                            (grid.player_x, grid.player_y),
+                            (e.x, e.y),
+                            blocked={(e.x, e.y)},
+                            allow_counter=True,
+                        )
+                        is not None
+                    )
+                    events_out.append(
+                        {
+                            "id": e.id,
+                            "name": e.name,
+                            "x": e.x,
+                            "y": e.y,
+                            "warp": e.is_warp,
+                            "to_map": e.target_map_id,
+                            "trigger": "touch" if e.trigger in (1, 2) else "action",
+                            "reachable": is_reach,
+                            "has_commands": e.has_commands,
+                        }
+                    )
                 return {
                     "map_id": grid.map_id,
                     "map_name": grid.map_name,
@@ -290,10 +332,10 @@ class AgentToolbox:
                     "grid_w": grid.grid_w,
                     "grid_h": grid.grid_h,
                     "player": [grid.player_x, grid.player_y],
-                    "events": [
-                        {"id": e.id, "name": e.name, "x": e.x, "y": e.y, "warp": e.is_warp, "to_map": e.target_map_id}
-                        for e in grid.events[:25]
-                    ],
+                    "legend": "@=player .=walkable #=blocked W=warp E=event G=grass ~=water L=ledge",
+                    "ascii_map": render_ascii_map(grid),
+                    "reachable_frontiers": frontiers,
+                    "events": events_out,
                 }
             if name == "walk_to":
                 res = self.basic.walk_to(
@@ -310,6 +352,12 @@ class AgentToolbox:
                 return {"success": res.success, "reason": res.reason}
             if name == "interact_event":
                 res = self.basic.interact_event(
+                    int(args["event_id"]),
+                    max_steps=int(args.get("max_steps", 40)),
+                )
+                return {"success": res.success, "reason": res.reason, "data": res.data}
+            if name == "enter_warp":
+                res = self.basic.enter_warp(
                     int(args["event_id"]),
                     max_steps=int(args.get("max_steps", 40)),
                 )

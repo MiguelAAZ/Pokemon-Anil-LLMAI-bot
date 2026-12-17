@@ -261,3 +261,32 @@ def test_battle_switch_party_slot() -> None:
     finally:
         client.close()
         srv.stop()
+
+
+def test_wait_for_battle_menu_advances_animating_text() -> None:
+    srv = FakeBattleServer(wild=True)
+    srv.phase = "animating"
+    anim_counter = {"uses": 0}
+    orig_handle = srv._handle_button
+
+    def handle_anim(button: str) -> None:
+        if srv.phase == "animating" and button in ("USE", "C"):
+            anim_counter["uses"] += 1
+            if anim_counter["uses"] >= 2:
+                srv.phase = "command_menu"
+            return
+        orig_handle(button)
+
+    srv._handle_button = handle_anim  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BattleSkills(client, poll_interval=0.005)
+    try:
+        st = skills.wait_for_battle_menu(timeout=2.0)
+        assert st.mode == "battle"
+        assert st.battle is not None
+        assert st.battle.phase == "command_menu"
+        assert anim_counter["uses"] >= 2
+    finally:
+        client.close()
+        srv.stop()

@@ -4,7 +4,7 @@ import time
 
 from anil_bot.bridge_client import BridgeClient
 from anil_bot.models import DirectionName, GameState, SkillResult
-from anil_bot.pathfinding import find_path, find_path_adjacent, solid_event_tiles
+from anil_bot.pathfinding import find_path, find_path_adjacent
 
 DIR_TO_NAME: dict[str, str] = {
     "UP": "up",
@@ -163,9 +163,7 @@ class BasicSkills:
                 )
 
             grid = self.client.get_map_grid(radius=radius)
-            blocked = solid_event_tiles(grid)
-            blocked.discard((target_x, target_y))
-            path = find_path(grid, cur_pos, (target_x, target_y), blocked=blocked)
+            path = find_path(grid, cur_pos, (target_x, target_y))
             if not path:
                 return SkillResult(
                     success=False,
@@ -214,6 +212,127 @@ class BasicSkills:
             state=final_state,
         )
 
+    def enter_warp(self, event_id: int, max_steps: int = 40) -> SkillResult:
+        state = self._wait_until_settled(timeout=0.5)
+        if state.mode != "overworld" or state.player is None:
+            return SkillResult(
+                success=False,
+                reason=f"cannot_enter_warp_in_mode_{state.mode}",
+                state=state,
+            )
+
+        start_map = state.player.map_id
+        grid = self.client.get_map_grid(radius=20)
+        target_ev = next((ev for ev in grid.events if ev.id == event_id), None)
+        if target_ev is None:
+            return SkillResult(
+                success=False,
+                reason="event_not_found",
+                state=state,
+                data={"event_id": event_id},
+            )
+
+        walk_res = self.walk_to(target_ev.x, target_ev.y, max_steps=max_steps)
+        if walk_res.reason == "map_changed" or (
+            walk_res.state and walk_res.state.player and walk_res.state.player.map_id != start_map
+        ):
+            return SkillResult(
+                success=True,
+                reason="map_changed",
+                steps_taken=walk_res.steps_taken,
+                state=walk_res.state,
+                data={"event_id": event_id, "event_name": target_ev.name},
+            )
+
+        if walk_res.success:
+            self.client.press_button("USE", frames=4)
+            time.sleep(self.poll_interval * 5)
+            after = self.client.get_state()
+            reason = (
+                "map_changed"
+                if (after.player and after.player.map_id != start_map)
+                else "warp_activated"
+            )
+            return SkillResult(
+                success=True,
+                reason=reason,
+                steps_taken=walk_res.steps_taken,
+                state=after,
+                data={"event_id": event_id, "event_name": target_ev.name},
+            )
+
+        if walk_res.reason != "no_path":
+            return SkillResult(
+                success=False,
+                reason=walk_res.reason,
+                steps_taken=walk_res.steps_taken,
+                state=walk_res.state,
+                data={"event_id": event_id},
+            )
+
+        # Solid door/warp tile: walk adjacent, face it, and step into it
+        cur_pos = (state.player.x, state.player.y)
+        adj_result = find_path_adjacent(
+            grid,
+            cur_pos,
+            (target_ev.x, target_ev.y),
+            blocked={(target_ev.x, target_ev.y)},
+            allow_counter=False,
+        )
+        if adj_result is None:
+            return SkillResult(
+                success=False,
+                reason="warp_unreachable",
+                state=state,
+                data={"event_id": event_id},
+            )
+
+        path, face_dir = adj_result
+        steps_taken = 0
+        if path:
+            adj_x, adj_y = cur_pos
+            for s in path:
+                dx, dy = DIR_DELTA[s]
+                adj_x += dx
+                adj_y += dy
+            adj_walk = self.walk_to(adj_x, adj_y, max_steps=max_steps)
+            steps_taken = adj_walk.steps_taken
+            if not adj_walk.success:
+                return SkillResult(
+                    success=False,
+                    reason=adj_walk.reason,
+                    steps_taken=steps_taken,
+                    state=adj_walk.state,
+                    data={"event_id": event_id},
+                )
+
+        self.turn(face_dir)  # type: ignore[arg-type]
+        step_res = self.step(face_dir)  # type: ignore[arg-type]
+        steps_taken += step_res.steps_taken
+        after = step_res.state or self.client.get_state()
+        if after.player and after.player.map_id != start_map:
+            return SkillResult(
+                success=True,
+                reason="map_changed",
+                steps_taken=steps_taken,
+                state=after,
+                data={"event_id": event_id, "event_name": target_ev.name},
+            )
+
+        if after.mode == "overworld":
+            self.client.press_button("USE", frames=4)
+            time.sleep(self.poll_interval * 5)
+            after = self.client.get_state()
+
+        changed = bool(after.player and after.player.map_id != start_map)
+        return SkillResult(
+            success=changed or after.mode != "overworld",
+            reason="map_changed" if changed else f"after_warp_{after.mode}",
+            steps_taken=steps_taken,
+            state=after,
+            data={"event_id": event_id, "event_name": target_ev.name},
+        )
+
     def interact_event(self, event_id: int, max_steps: int = 40) -> SkillResult:
         state = self._wait_until_settled(timeout=0.5)
         if state.mode != "overworld" or state.player is None:
@@ -233,13 +352,16 @@ class BasicSkills:
                 data={"event_id": event_id},
             )
 
+        if target_ev.is_warp and target_ev.trigger == 1:
+            return self.enter_warp(event_id, max_steps=max_steps)
+
         cur_pos = (state.player.x, state.player.y)
-        blocked = solid_event_tiles(grid, exclude_event_id=event_id)
         adj_result = find_path_adjacent(
             grid,
             cur_pos,
             (target_ev.x, target_ev.y),
-            blocked=blocked,
+            blocked={(target_ev.x, target_ev.y)},
+            allow_counter=True,
         )
         if adj_result is None:
             return SkillResult(
@@ -252,9 +374,11 @@ class BasicSkills:
         path, face_dir = adj_result
         steps_taken = 0
         if path:
-            dx, dy = DIR_DELTA[face_dir]
-            adj_x = target_ev.x - dx
-            adj_y = target_ev.y - dy
+            adj_x, adj_y = cur_pos
+            for s in path:
+                dx, dy = DIR_DELTA[s]
+                adj_x += dx
+                adj_y += dy
             walk_res = self.walk_to(adj_x, adj_y, max_steps=max_steps)
             steps_taken = walk_res.steps_taken
             if not walk_res.success:

@@ -65,8 +65,13 @@ def create_mcp_server():
 
     @mcp.tool()
     def interact_event(event_id: int, max_steps: int = 40) -> dict[str, Any]:
-        """Walk next to an event/NPC/door by event_id, face it, and press USE."""
+        """Walk next to an event/NPC/door by event_id (even over counters), face it, and press USE."""
         return basic.interact_event(event_id, max_steps=max_steps).model_dump()
+
+    @mcp.tool()
+    def enter_warp(event_id: int, max_steps: int = 40) -> dict[str, Any]:
+        """Walk onto a warp/door/exit event (or step into solid doors) to change map."""
+        return basic.enter_warp(event_id, max_steps=max_steps).model_dump()
 
     @mcp.tool()
     def advance_dialogue(max_presses: int = 30) -> dict[str, Any]:

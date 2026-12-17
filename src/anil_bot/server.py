@@ -14,6 +14,7 @@ from anil_bot.models import (
     BattleSwitchRequest,
     BattleUseMoveRequest,
     BattleWaitMenuRequest,
+    EnterWarpRequest,
     GameState,
     InteractEventRequest,
     MapGrid,
@@ -111,6 +112,13 @@ def create_app(
     def skill_interact_event(req: InteractEventRequest) -> SkillResult:
         try:
             return basic.interact_event(req.event_id, max_steps=req.max_steps)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/enter-warp", response_model=SkillResult)
+    def skill_enter_warp(req: EnterWarpRequest) -> SkillResult:
+        try:
+            return basic.enter_warp(req.event_id, max_steps=req.max_steps)
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

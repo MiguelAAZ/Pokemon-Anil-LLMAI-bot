@@ -42,12 +42,19 @@ class BattleSkills:
 
     def wait_for_battle_menu(self, timeout: float = 8.0) -> GameState:
         deadline = time.monotonic() + timeout
+        confirm_interval = (
+            max(self.poll_interval * 4, 0.35)
+            if self.poll_interval >= 0.02
+            else self.poll_interval * 2
+        )
+        last_confirm = 0.0
         state = self._enrich_state(self.client.get_state())
         while time.monotonic() < deadline:
             if state.mode == "choice":
                 return state
             if state.mode == "dialogue":
                 self.client.press_button("USE", frames=4)
+                last_confirm = time.monotonic()
                 time.sleep(self.poll_interval * 3)
                 state = self._enrich_state(self.client.get_state())
                 continue
@@ -55,6 +62,11 @@ class BattleSkills:
                 return state
             if state.battle and state.battle.phase in ("command_menu", "fight_menu", "party_menu"):
                 return state
+            now = time.monotonic()
+            if state.battle and state.battle.phase in ("animating", "intro"):
+                if (now - last_confirm) >= confirm_interval:
+                    self.client.press_button("USE", frames=4)
+                    last_confirm = now
             time.sleep(self.poll_interval)
             state = self._enrich_state(self.client.get_state())
         return state

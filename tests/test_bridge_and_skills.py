@@ -105,6 +105,19 @@ class FakeAnilGameServer:
         for col in range(w):
             passable[0][col] &= ~BIT_UP
             passable[h - 1][col] &= ~BIT_DOWN
+        for ev in self.events:
+            if not ev.get("through") and not ev.get("is_warp"):
+                ex, ey = ev["x"], ev["y"]
+                if 0 <= ex < w and 0 <= ey < h:
+                    passable[ey][ex] = 0
+                    if ex > 0:
+                        passable[ey][ex - 1] &= ~BIT_RIGHT
+                    if ex + 1 < w:
+                        passable[ey][ex + 1] &= ~BIT_LEFT
+                    if ey > 0:
+                        passable[ey - 1][ex] &= ~BIT_DOWN
+                    if ey + 1 < h:
+                        passable[ey + 1][ex] &= ~BIT_UP
         return {
             "map_id": self.map_id,
             "map_name": self.map_name,
@@ -135,7 +148,10 @@ class FakeAnilGameServer:
                 self.direction = new_dir
                 if frames >= 4:
                     nx, ny = self.x + dx, self.y + dy
-                    occupied = any(ev["x"] == nx and ev["y"] == ny and not ev["through"] for ev in self.events)
+                    occupied = any(
+                        ev["x"] == nx and ev["y"] == ny and not ev["through"] and not ev["is_warp"]
+                        for ev in self.events
+                    )
                     if 0 <= nx < 6 and 0 <= ny < 6 and not occupied:
                         self.x, self.y = nx, ny
                         if self.battle_trigger_tile == (self.x, self.y):
@@ -288,6 +304,134 @@ def test_dialogue_stops_on_choice_and_selects_option() -> None:
         assert srv.selected_choice_index == 2
         assert sel.state is not None
         assert sel.state.mode == "overworld"
+    finally:
+        client.close()
+        srv.stop()
+
+
+def test_enter_warp_walkable_and_solid_door() -> None:
+    srv = FakeAnilGameServer()
+    # Walkable exit mat at (2, 4) with trigger=1
+    srv.events.append(
+        {
+            "id": 9,
+            "name": "FlechaSalida",
+            "x": 2,
+            "y": 4,
+            "direction": 2,
+            "trigger": 1,
+            "through": False,
+            "is_warp": True,
+            "target_map_id": 4,
+        }
+    )
+    # Solid door at (4, 0) with trigger=1
+    srv.events.append(
+        {
+            "id": 10,
+            "name": "PuertaCentro",
+            "x": 4,
+            "y": 0,
+            "direction": 8,
+            "trigger": 1,
+            "through": False,
+            "is_warp": True,
+            "target_map_id": 31,
+        }
+    )
+    orig_handle = srv._handle_button
+
+    def handle_with_warps(button: str, frames: int) -> None:
+        prev_x, prev_y = srv.x, srv.y
+        orig_handle(button, frames)
+        if (srv.x, srv.y) == (2, 4):
+            srv.map_id = 4
+            srv.map_name = "Ciudad Verde"
+        elif (prev_x, prev_y) == (4, 1) and button == "UP" and frames >= 4:
+            srv.map_id = 31
+            srv.map_name = "Centro Pokémon"
+
+    srv._handle_button = handle_with_warps  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BasicSkills(client, poll_interval=0.005)
+    try:
+        r1 = skills.enter_warp(9, max_steps=20)
+        assert r1.success is True
+        assert r1.reason == "map_changed"
+        assert r1.state is not None
+        assert r1.state.player.map_id == 4
+
+        # Reset back and test solid door where (4,0) is impassable
+        srv.map_id = 4
+        srv.x, srv.y = 4, 2
+        orig_grid = srv._grid_payload
+
+        def grid_with_solid_door() -> dict[str, Any]:
+            g = orig_grid()
+            # Top wall row y=0 is solid everywhere, including the closed door at (4, 0)
+            for col in range(6):
+                g["passable"][0][col] = 0
+                g["passable"][1][col] &= ~BIT_UP
+            return g
+
+        srv._grid_payload = grid_with_solid_door  # type: ignore[method-assign]
+        r2 = skills.enter_warp(10, max_steps=20)
+        assert r2.success is True
+        assert r2.reason == "map_changed"
+        assert r2.state is not None
+        assert r2.state.player.map_id == 31
+    finally:
+        client.close()
+        srv.stop()
+
+
+def test_interact_event_over_counter() -> None:
+    srv = FakeAnilGameServer()
+    srv.x, srv.y = 2, 4
+    srv.events = [
+        {
+            "id": 6,
+            "name": "Joy",
+            "x": 2,
+            "y": 0,
+            "direction": 2,
+            "trigger": 0,
+            "through": False,
+            "is_warp": False,
+            "target_map_id": None,
+        }
+    ]
+    orig_grid = srv._grid_payload
+    orig_handle = srv._handle_button
+
+    def grid_with_counter() -> dict[str, Any]:
+        g = orig_grid()
+        # Counter row y=1 is completely solid
+        for col in range(6):
+            g["passable"][1][col] = 0
+            g["passable"][2][col] &= ~BIT_UP
+            g["passable"][0][col] &= ~BIT_DOWN
+        return g
+
+    def handle_counter_talk(button: str, frames: int) -> None:
+        if button in ("USE", "C") and srv.mode == "overworld" and (srv.x, srv.y) == (2, 2) and srv.direction == 8:
+            srv.mode = "dialogue"
+            srv.dialogue_queue = ["¡Bienvenida al Centro Pokémon!"]
+            return
+        orig_handle(button, frames)
+
+    srv._grid_payload = grid_with_counter  # type: ignore[method-assign]
+    srv._handle_button = handle_counter_talk  # type: ignore[method-assign]
+    srv.start()
+    client = BridgeClient(port=srv.port, timeout=2.0)
+    skills = BasicSkills(client, poll_interval=0.005)
+    try:
+        res = skills.interact_event(6, max_steps=20)
+        assert res.success is True
+        assert res.state is not None
+        assert res.state.mode == "dialogue"
+        assert res.state.dialogue.text == "¡Bienvenida al Centro Pokémon!"
     finally:
         client.close()
         srv.stop()
