@@ -160,6 +160,93 @@ module AnilAIBridge
     log("serialize_bag_menu error: #{e.class}: #{e.message}")
     nil
   end
+
+  def self.serialize_pause_menu
+    modal = current_modal
+    return nil unless modal && modal[:type] == "pause_menu"
+    scene = modal[:scene]
+    sprites = scene ? (scene.instance_variable_get(:@sprites) rescue nil) : nil
+    cmdwin = sprites && sprites["cmdwindow"]
+    cursor = cmdwin ? (cmdwin.index.to_i rescue 0) : 0
+    cmds = modal[:commands].is_a?(Array) ? modal[:commands] : []
+    {
+      "cursor_index" => cursor,
+      "commands"     => cmds
+    }
+  rescue Exception => e
+    log("serialize_pause_menu error: #{e.class}: #{e.message}")
+    nil
+  end
+
+  def self.serialize_party_menu
+    modal = current_modal
+    return nil unless modal && modal[:type] == "party_menu"
+    scene = modal[:scene]
+    cursor = scene ? (scene.instance_variable_get(:@activecmd).to_i rescue 0) : 0
+    party_size = ($player && $player.respond_to?(:party) && $player.party ? $player.party.length : 0) rescue 0
+    {
+      "cursor_index" => cursor,
+      "switching"    => !!modal[:switching],
+      "party_size"   => party_size
+    }
+  rescue Exception => e
+    log("serialize_party_menu error: #{e.class}: #{e.message}")
+    nil
+  end
+
+  def self.serialize_move_entry(mv, slot = 0)
+    return nil if mv.nil? || (mv.respond_to?(:id) && mv.id.nil?)
+    cat = if (mv.physicalMove? rescue false)
+            "physical"
+          elsif (mv.specialMove? rescue false)
+            "special"
+          else
+            "status"
+          end
+    {
+      "slot"     => slot,
+      "id"       => mv.id.to_s,
+      "name"     => (mv.name.to_s rescue mv.id.to_s),
+      "type"     => (mv.type.to_s rescue "NORMAL"),
+      "category" => cat,
+      "power"    => (mv.baseDamage.to_i rescue 0),
+      "pp"       => (mv.pp.to_i rescue 0)
+    }
+  rescue Exception
+    nil
+  end
+
+  def self.serialize_forget_move
+    modal = current_modal
+    return nil unless modal && modal[:type] == "forget_move"
+    scene = modal[:scene]
+    pkmn = scene ? (scene.instance_variable_get(:@pokemon) rescue nil) : nil
+    sprites = scene ? (scene.instance_variable_get(:@sprites) rescue nil) : nil
+    movesel = sprites && sprites["movesel"]
+    cursor = movesel ? (movesel.index.to_i rescue 0) : 0
+    current_moves = []
+    if pkmn && pkmn.respond_to?(:moves) && pkmn.moves
+      pkmn.moves.each_with_index do |mv, idx|
+        entry = serialize_move_entry(mv, idx)
+        current_moves << entry if entry
+      end
+    end
+    new_mv_id = modal[:move_to_learn]
+    new_move = nil
+    if new_mv_id && defined?(Pokemon::Move)
+      mv_obj = (Pokemon::Move.new(new_mv_id) rescue nil)
+      new_move = serialize_move_entry(mv_obj, 4) if mv_obj
+    end
+    {
+      "pokemon_name"  => (pkmn ? pkmn.name.to_s : ""),
+      "cursor_index"  => cursor,
+      "current_moves" => current_moves,
+      "new_move"      => new_move
+    }
+  rescue Exception => e
+    log("serialize_forget_move error: #{e.class}: #{e.message}")
+    nil
+  end
 end
 
 if defined?(PokemonItemFind_Scene)
@@ -302,10 +389,108 @@ if defined?(PokemonParty_Scene)
       alias anil_ai_orig_pbChoosePokemon pbChoosePokemon
       def pbChoosePokemon(switching = false, initialsel = -1, canswitch = 0)
         in_battle = !!($game_temp&.in_battle)
+        AnilAIBridge.push_modal({ type: "party_menu", scene: self, switching: !!switching })
         AnilAIBridge.set_battle_phase("party_menu", nil, true) if in_battle
         anil_ai_orig_pbChoosePokemon(switching, initialsel, canswitch)
       ensure
         AnilAIBridge.set_battle_phase("animating", nil, false) if in_battle
+        AnilAIBridge.pop_modal
+      end
+    end
+
+    unless method_defined?(:anil_ai_orig_party_pbShowCommands)
+      alias anil_ai_orig_party_pbShowCommands pbShowCommands
+      def pbShowCommands(helptext, commands, index = 0)
+        cmds = commands.is_a?(Array) ? commands.map { |c| AnilAIBridge.strip_text_tags(c.to_s) } : []
+        AnilAIBridge.push_modal({
+          type:    "choice",
+          text:    AnilAIBridge.strip_text_tags(helptext.to_s),
+          choices: {
+            "commands" => cmds,
+            "default"  => index.to_i,
+            "cancel"   => cmds.length
+          }
+        })
+        anil_ai_orig_party_pbShowCommands(helptext, commands, index)
+      ensure
+        AnilAIBridge.pop_modal
+      end
+    end
+
+    unless method_defined?(:anil_ai_orig_pbDisplayConfirm)
+      alias anil_ai_orig_pbDisplayConfirm pbDisplayConfirm
+      def pbDisplayConfirm(text)
+        AnilAIBridge.push_modal({
+          type:    "choice",
+          text:    AnilAIBridge.strip_text_tags(text.to_s),
+          choices: {
+            "commands" => ["Sí", "No"],
+            "default"  => 0,
+            "cancel"   => 2
+          }
+        })
+        anil_ai_orig_pbDisplayConfirm(text)
+      ensure
+        AnilAIBridge.pop_modal
+      end
+    end
+  end
+end
+
+if defined?(PokemonPauseMenu_Scene)
+  class PokemonPauseMenu_Scene
+    unless method_defined?(:anil_ai_orig_pause_pbShowCommands)
+      alias anil_ai_orig_pause_pbShowCommands pbShowCommands
+      def pbShowCommands(commands)
+        cmds = commands.is_a?(Array) ? commands.map { |c| AnilAIBridge.strip_text_tags(c.to_s) } : []
+        AnilAIBridge.push_modal({ type: "pause_menu", scene: self, commands: cmds })
+        anil_ai_orig_pause_pbShowCommands(commands)
+      ensure
+        AnilAIBridge.pop_modal
+      end
+    end
+  end
+end
+
+if defined?(PokemonSummary_Scene)
+  class PokemonSummary_Scene
+    unless method_defined?(:anil_ai_orig_pbChooseMoveToForget)
+      alias anil_ai_orig_pbChooseMoveToForget pbChooseMoveToForget
+      def pbChooseMoveToForget(move_to_learn)
+        AnilAIBridge.push_modal({ type: "forget_move", scene: self, move_to_learn: move_to_learn })
+        anil_ai_orig_pbChooseMoveToForget(move_to_learn)
+      ensure
+        AnilAIBridge.pop_modal
+      end
+    end
+  end
+end
+
+if defined?(PokemonPokedexInfo_Scene)
+  class PokemonPokedexInfo_Scene
+    unless method_defined?(:anil_ai_orig_pbSceneBrief)
+      alias anil_ai_orig_pbSceneBrief pbSceneBrief
+      def pbSceneBrief
+        sp_data = (GameData::Species.try_get(@species) rescue nil)
+        sp_name = sp_data ? sp_data.name.to_s : @species.to_s
+        AnilAIBridge.push_modal({ type: "pokedex_entry", text: "Registro Pokédex: #{sp_name}" })
+        anil_ai_orig_pbSceneBrief
+      ensure
+        AnilAIBridge.pop_modal
+      end
+    end
+  end
+end
+
+if defined?(PokemonEvolutionScene)
+  class PokemonEvolutionScene
+    unless method_defined?(:anil_ai_orig_pbEvolution)
+      alias anil_ai_orig_pbEvolution pbEvolution
+      def pbEvolution(cancancel = true)
+        AnilAIBridge.push_modal({ type: "evolution", text: "Evolución en curso" })
+        anil_ai_orig_pbEvolution(cancancel)
+      ensure
+        AnilAIBridge.pop_modal
       end
     end
   end

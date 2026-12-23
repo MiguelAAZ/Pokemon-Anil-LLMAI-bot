@@ -229,6 +229,28 @@ class BattleSkills:
             state=after,
         )
 
+    def _select_party_slot(self, state: GameState, party_slot: int) -> tuple[GameState, int]:
+        """Navigate Essentials' 2-column Party UI using RIGHT/LEFT (+1/-1, not DOWN which jumps +2)."""
+        steps_taken = 0
+        if state.party_menu is not None:
+            for _ in range(10):
+                pm = state.party_menu
+                if pm is None or pm.cursor_index == party_slot:
+                    break
+                btn = "RIGHT" if party_slot > pm.cursor_index else "LEFT"
+                self.client.press_button(btn, frames=2)
+                steps_taken += 1
+                time.sleep(self.poll_interval * 2)
+                state = self._enrich_state(self.client.get_state())
+            return state, steps_taken
+
+        for _ in range(party_slot):
+            self.client.press_button("RIGHT", frames=2)
+            steps_taken += 1
+            time.sleep(self.poll_interval * 2)
+        state = self._enrich_state(self.client.get_state())
+        return state, steps_taken
+
     def battle_switch(self, party_slot: int) -> SkillResult:
         if party_slot < 0 or party_slot > 5:
             return SkillResult(success=False, reason="invalid_party_slot")
@@ -260,10 +282,8 @@ class BattleSkills:
                 state=state,
             )
 
-        for _ in range(party_slot):
-            self.client.press_button("DOWN", frames=2)
-            steps_taken += 1
-            time.sleep(self.poll_interval * 2)
+        state, sel_steps = self._select_party_slot(state, party_slot)
+        steps_taken += sel_steps
 
         # Select Pokémon -> "Cambiar" (first command)
         self.client.press_button("USE", frames=2)
@@ -549,10 +569,8 @@ class BattleSkills:
 
         # If using medicine on multi-member party, party_menu opens
         if state.mode == "battle" and state.battle and state.battle.phase == "party_menu":
-            for _ in range(party_slot):
-                self.client.press_button("DOWN", frames=2)
-                steps_taken += 1
-                time.sleep(self.poll_interval * 2)
+            state, p_steps = self._select_party_slot(state, party_slot)
+            steps_taken += p_steps
             self.client.press_button("USE", frames=3)
             steps_taken += 1
             time.sleep(self.poll_interval * 4)

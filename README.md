@@ -1,4 +1,4 @@
-# Pokémon Añil AI Bot (`anil-ai-bot`) — `v0.4.0`
+# Pokémon Añil AI Bot (`anil-ai-bot`) — `v0.5.0`
 
 Arquitectura tipo **Mineflayer + Servidor Local / MCP + Agente Jerárquico Gemini** para jugar **Pokémon Añil v4.14** (Pokémon Essentials v21.1 + Deluxe Battle Kit sobre `mkxp-z`) sin OCR ni captura de píxeles.
 
@@ -63,20 +63,30 @@ Visores y APIs adicionales:
 
 ---
 
-## 3. Capacidades actuales (`v0.4.0`)
+## 3. Capacidades actuales (`v0.5.0`)
 
-### Plugin Bridge Ruby (`plugin/AnilAIBridge/` v0.4.0)
+### Plugin Bridge Ruby (`plugin/AnilAIBridge/` v0.5.0)
 - Socket TCP local no bloqueante (`127.0.0.1:4567`, protocolo JSON-Lines) e inyección virtual en `Input` sin necesidad de foco de ventana ni macros de teclado.
-- Modos detectados en tiempo real: `overworld`, `dialogue`, `choice`, `item_popup`, `mart`, `battle`, `bag`, `title`, `menu`.
+- Modos detectados en tiempo real: `overworld`, `dialogue`, `choice`, `item_popup`, `mart`, `battle`, `bag`, `pause_menu`, `party_menu`, `forget_move`, `title`, `menu`.
 - **Hooks de UI y combate**:
-  - Ventanas explicativas de objetos recibidos (`PokemonItemFind_Scene`, `GetKeyItemScene`).
+  - Ventanas explicativas de objetos recibidos (`PokemonItemFind_Scene`, `GetKeyItemScene`), registro de Pokédex (`PokemonPokedexInfo_Scene#pbSceneBrief`) y evoluciones (`PokemonEvolutionScene#pbEvolution`).
+  - Menú de pausa (`PokemonPauseMenu_Scene`), equipo (`PokemonParty_Scene`, navegación de 2 columnas con `RIGHT`/`LEFT`), aprender 5.º movimiento (`PokemonSummary_Scene#pbChooseMoveToForget`).
   - Tienda Pokémon (`PokemonMart_Scene`: lista de compra, cantidad, confirmaciones y texto pausado).
   - Combate (`Battle::Scene`: fase de menú, cursor, Pokémon activos, tipos, stats, movimientos y PP).
   - Mochila y equipo en combate (`PokemonBag_Scene`, `PokemonParty_Scene`) exponiendo `bag_menu` (`pocket`, `cursor_index`, `ball_pocket`, `items`) con prioridad correcta de bolsillos en Añil (**3** *Poké Balls*, **2** *Medicinas*, **1** *Objetos*, **8** *Obj. Clave*).
 
-### Navegación, Overworld y Tienda (`BasicSkills` + `pathfinding.py`)
-- `walk_to(x, y)`: **A\*** sobre bitmasks direccionales reales del mapa (con opción `avoid_warps=True`).
+### Canal bidireccional Humano ↔ Agente (`agent_inbox.json`)
+- Buzón atómico separado (`agent_inbox.json`) para que tus pistas del Dashboard **nunca se pierdan** si el agente termina un turno al mismo tiempo.
+- **Directiva activa (`active_directive`)** visible directamente tanto para el Planificador como para el Ejecutor táctico (y botón `complete_directive` cuando la cumple).
+- **Pregunta voluntaria `ask_user(question, reason)`**: si el agente está genuinamente bloqueado, puede pausar y preguntarte en el Dashboard (**"El agente te pregunta"**, `POST /agent/answer`).
+- **`quest_journal` y `thought_log`**: cuaderno de misiones/bloqueos abiertos y diario de razonamiento en vivo en el Dashboard.
+
+### Navegación, Overworld, Equipo/Mochila y Tienda (`BasicSkills` + `MenuSkills`)
+- `walk_to(x, y)`: **A\*** sobre bitmasks direccionales reales del mapa (con opción `avoid_warps=True` y **saltos de 2 casillas por desniveles `L`**).
 - `walk_towards(x, y)`: navegación de largo alcance por tramos cuando el destino está fuera de la ventana local (`radius=18`), evitando puertas/warps accidentales.
+- `swap_party_lead(party_slot)`: cambia el Pokémon líder fuera de combate (`Pausa → Pokémon`).
+- `use_bag_item(item_id, party_slot, action)`: usa pociones/MTs/objetos clave o equipa objetos (`action="give"`, ej. *Gafas Especiales*) fuera de combate.
+- `save_game()` y `choose_move_to_forget(slot)`.
 - `enter_warp(event_id)`: cruza puertas, alfombras de salida o escaleras (tanto transitables como sólidas).
 - `interact_event(event_id)`: habla con NPCs y carteles, **también por encima de mostradores de 1 casilla** (Enfermera Joy, dependiente).
 - `advance_dialogue(max_presses)`: avanza diálogos y cierra popups de objetos (`item_popup`) capturando todo el texto.
@@ -130,7 +140,7 @@ Visores y APIs adicionales:
 - **El agente piensa y llama herramientas, pero el personaje no se mueve:**
   - Revisa *"Últimas acciones"* en el Dashboard. Si aparece `"dry_run": true`, relanza el agente **sin `--dry-run`**.
 - **No aparecen `bag_menu`, `mart` o `item_popup`, o falta una skill nueva:**
-  - Consulta `http://127.0.0.1:8000/state` y verifica que `bridge_version` sea `"0.4.0"`. Si es anterior, ejecuta `install_plugin.ps1`, abre una vez `Game.exe debug` hasta el título, vuelve a `Game.exe` normal y reinicia `anil_bot.server`.
+  - Consulta `http://127.0.0.1:8000/state` y verifica que `bridge_version` sea `"0.5.0"`. Si es anterior, ejecuta `install_plugin.ps1`, abre una vez `Game.exe debug` hasta el título, vuelve a `Game.exe` normal y reinicia `anil_bot.server`.
 - **Error de conexión al puerto `4567`:**
   - Asegúrate de tener `Game.exe` abierto con la partida cargada (no en la pantalla de título) y un solo proceso `anil_bot.server` activo.
 

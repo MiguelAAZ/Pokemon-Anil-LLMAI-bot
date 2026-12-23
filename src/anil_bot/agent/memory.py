@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import unicodedata
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -50,6 +53,10 @@ class AgentMemory(BaseModel):
     world_graph: dict[str, dict[str, Any]] = Field(default_factory=dict)
     last_pos: list[int] | None = None
     user_hint: str | None = None
+    active_directive: str | None = None
+    directive_turns_left: int = 0
+    quest_journal: list[str] = Field(default_factory=list)
+    thought_log: list[dict[str, Any]] = Field(default_factory=list)
     turns_on_current_goal: int = 0
     pending_clue_replan: bool = False
     last_signature: str | None = None
@@ -73,10 +80,44 @@ class AgentMemory(BaseModel):
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(
             json.dumps(self.model_dump(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp, path)
+
+    def add_thought(self, source: str, summary: str) -> None:
+        clean = re.sub(r"\s+", " ", (summary or "").strip())
+        if not clean:
+            return
+        self.thought_log.append(
+            {
+                "turn": self.turn_count,
+                "source": source,
+                "summary": clean[:300],
+            }
+        )
+        if len(self.thought_log) > 20:
+            self.thought_log = self.thought_log[-20:]
+
+    def set_directive(self, text: str, turns: int = 8, reset_goal: bool = False) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        if reset_goal:
+            self.reset_goal(clean)
+        self.active_directive = clean
+        self.directive_turns_left = max(1, turns)
+        self.user_hint = clean
+
+    def clear_directive(self) -> None:
+        self.active_directive = None
+        self.directive_turns_left = 0
+
+    def update_quest_journal(self, entries: list[str]) -> None:
+        cleaned = [re.sub(r"\s+", " ", str(e)).strip()[:160] for e in entries if str(e).strip()]
+        self.quest_journal = cleaned[:10]
 
     @staticmethod
     def build_signature(state: GameState) -> str:
@@ -552,3 +593,103 @@ class AgentMemory(BaseModel):
         if new_hint is not None:
             clean = new_hint.strip()
             self.user_hint = clean or None
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class AgentInbox:
+    """Separate atomic inbox file (agent_inbox.json) for Human <-> Agent hints & questions.
+
+    Keeping this separate from agent_state.json prevents AgentMemory.save() from
+    overwriting hints submitted by the user via the dashboard mid-turn.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def _read(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"pending_hints": [], "pending_question": None, "pending_answer": None}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Inbox root must be dict")
+            data.setdefault("pending_hints", [])
+            data.setdefault("pending_question", None)
+            data.setdefault("pending_answer", None)
+            return data
+        except (OSError, json.JSONDecodeError, ValueError):
+            return {"pending_hints": [], "pending_question": None, "pending_answer": None}
+
+    def enqueue_hint(self, text: str, reset_goal: bool = True) -> dict[str, Any]:
+        clean = text.strip()
+        data = self._read()
+        entry = {
+            "id": uuid.uuid4().hex[:8],
+            "text": clean,
+            "reset_goal": bool(reset_goal),
+            "ts": time.time(),
+        }
+        data["pending_hints"].append(entry)
+        _atomic_write_json(self.path, data)
+        return entry
+
+    def consume_hints(self) -> list[dict[str, Any]]:
+        data = self._read()
+        hints = list(data.get("pending_hints") or [])
+        if hints:
+            data["pending_hints"] = []
+            _atomic_write_json(self.path, data)
+        return hints
+
+    def post_question(self, question: str, reason: str, turn: int) -> dict[str, Any]:
+        data = self._read()
+        q = {
+            "id": uuid.uuid4().hex[:8],
+            "question": question.strip()[:500],
+            "reason": reason.strip()[:300],
+            "turn": int(turn),
+            "ts": time.time(),
+        }
+        data["pending_question"] = q
+        data["pending_answer"] = None
+        _atomic_write_json(self.path, data)
+        return q
+
+    def submit_answer(self, answer: str, question_id: str | None = None) -> dict[str, Any]:
+        data = self._read()
+        pq = data.get("pending_question")
+        qid = question_id or (pq.get("id") if isinstance(pq, dict) else None)
+        ans = {
+            "question_id": qid,
+            "answer": answer.strip()[:400],
+            "ts": time.time(),
+        }
+        data["pending_answer"] = ans
+        data["pending_question"] = None
+        _atomic_write_json(self.path, data)
+        return ans
+
+    def consume_answer(self, question_id: str) -> str | None:
+        data = self._read()
+        ans = data.get("pending_answer")
+        if not isinstance(ans, dict):
+            return None
+        if ans.get("question_id") and ans["question_id"] != question_id:
+            return None
+        text = str(ans.get("answer") or "").strip()
+        data["pending_answer"] = None
+        _atomic_write_json(self.path, data)
+        return text or None
+
+    def get_snapshot(self) -> dict[str, Any]:
+        data = self._read()
+        return {
+            "pending_hints_count": len(data.get("pending_hints") or []),
+            "pending_question": data.get("pending_question"),
+        }

@@ -8,19 +8,21 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-from anil_bot.agent.memory import AgentMemory
+from anil_bot.agent.memory import AgentInbox, AgentMemory
 from anil_bot.bridge_client import BridgeClient, BridgeError
 from anil_bot.dashboard import DASHBOARD_HTML
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.knowledge.type_chart import TypeChart
 from anil_bot.models import (
     AdvanceDialogueRequest,
+    AgentAnswerRequest,
     AgentHintRequest,
     BattleSwitchRequest,
     BattleThrowBallRequest,
     BattleUseItemRequest,
     BattleUseMoveRequest,
     BattleWaitMenuRequest,
+    ChooseMoveToForgetRequest,
     EnterWarpRequest,
     GameState,
     HoldButtonsRequest,
@@ -31,13 +33,16 @@ from anil_bot.models import (
     SelectChoiceRequest,
     SkillResult,
     StepRequest,
+    SwapPartyLeadRequest,
     TurnRequest,
+    UseBagItemRequest,
     WalkToRequest,
     WalkTowardsRequest,
 )
 from anil_bot.pathfinding import compute_reachable, find_path_adjacent, render_ascii_map
 from anil_bot.skills.basic import BasicSkills
 from anil_bot.skills.battle import BattleSkills
+from anil_bot.skills.menu import MenuSkills
 
 
 def _default_state_file() -> Path:
@@ -58,13 +63,15 @@ def create_app(
     chart = type_chart or TypeChart()
     basic = BasicSkills(bridge, poll_interval=poll_interval)
     battle = BattleSkills(bridge, type_chart=chart, poll_interval=poll_interval)
+    menu = MenuSkills(bridge, poll_interval=poll_interval)
     guides = guide_search if guide_search is not None else GuideSearch()
     agent_state_path = state_file or _default_state_file()
+    inbox = AgentInbox(agent_state_path.with_name("agent_inbox.json"))
 
     app = FastAPI(
         title="Pokémon Añil AI Local Server",
-        version="0.4.0",
-        description="Local HTTP hub, live radar dashboard, movement/battle skills, and guide search for Pokémon Añil v4.14.",
+        version="0.5.0",
+        description="Local HTTP hub, live radar dashboard, movement/battle/menu skills, and guide search for Pokémon Añil v4.14.",
     )
 
     @app.get("/", response_class=HTMLResponse)
@@ -133,21 +140,26 @@ def create_app(
             "frontiers": frontiers,
             "events": events_out,
             "agent": agent_data,
+            "inbox": inbox.get_snapshot(),
         }
 
     @app.post("/agent/hint")
     def post_agent_hint(req: AgentHintRequest) -> dict[str, Any]:
-        mem = AgentMemory.load(agent_state_path)
-        if req.reset_goal:
-            mem.reset_goal(req.hint)
-        else:
-            mem.user_hint = req.hint.strip()
-        mem.save(agent_state_path)
+        entry = inbox.enqueue_hint(req.hint, reset_goal=req.reset_goal)
         return {
             "ok": True,
-            "user_hint": mem.user_hint,
-            "reset_goal": req.reset_goal,
-            "current_goal": mem.current_goal,
+            "hint_id": entry["id"],
+            "user_hint": entry["text"],
+            "reset_goal": entry["reset_goal"],
+        }
+
+    @app.post("/agent/answer")
+    def post_agent_answer(req: AgentAnswerRequest) -> dict[str, Any]:
+        ans = inbox.submit_answer(req.answer, question_id=req.question_id)
+        return {
+            "ok": True,
+            "question_id": ans["question_id"],
+            "answer": ans["answer"],
         }
 
     @app.get("/state", response_model=GameState)
@@ -321,6 +333,38 @@ def create_app(
     def battle_use_item_endpoint(req: BattleUseItemRequest) -> SkillResult:
         try:
             return battle.battle_use_item(req.item_id, party_slot=req.party_slot)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/menu/swap-lead", response_model=SkillResult)
+    def menu_swap_lead_endpoint(req: SwapPartyLeadRequest) -> SkillResult:
+        try:
+            return menu.swap_party_lead(req.party_slot)
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/menu/use-item", response_model=SkillResult)
+    def menu_use_item_endpoint(req: UseBagItemRequest) -> SkillResult:
+        try:
+            return menu.use_bag_item_out_of_battle(
+                req.item_id,
+                party_slot=req.party_slot,
+                action=req.action,
+            )
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/menu/save", response_model=SkillResult)
+    def menu_save_endpoint() -> SkillResult:
+        try:
+            return menu.save_game()
+        except BridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/skills/menu/forget-move", response_model=SkillResult)
+    def menu_forget_move_endpoint(req: ChooseMoveToForgetRequest) -> SkillResult:
+        try:
+            return menu.choose_move_to_forget(req.slot)
         except BridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

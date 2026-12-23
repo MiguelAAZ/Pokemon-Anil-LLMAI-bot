@@ -12,5 +12,7 @@ build/
 # Extracted guide data, agent state & logs
 knowledge/extracted/
 agent_state.json
+agent_state_*.json
+agent_inbox.json
 *.log
 .env

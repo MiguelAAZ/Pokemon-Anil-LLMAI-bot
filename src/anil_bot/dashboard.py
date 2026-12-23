@@ -444,11 +444,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </section>
 
     <section class="col">
+      <div id="questionCard" class="card" style="display:none; border-color: var(--warn);">
+        <h2>
+          <span style="color: var(--warn);">El agente te pregunta</span>
+          <span id="questionTurn" class="muted">-</span>
+        </h2>
+        <div id="questionText" class="goal-text" style="margin-bottom:6px;"></div>
+        <div id="questionReason" class="muted" style="margin-bottom:8px;"></div>
+        <form id="answerForm" class="hint-form">
+          <div class="hint-row">
+            <input id="answerInput" type="text" maxlength="400" placeholder="Escribe tu respuesta para desbloquear al agente...">
+            <button type="submit">Responder</button>
+          </div>
+          <div id="answerStatus" class="muted"></div>
+        </form>
+      </div>
+
       <div class="card">
         <h2>
           <span>Cerebro del Agente</span>
           <span id="turnLabel" class="muted">Turno: 0</span>
         </h2>
+        <div id="directiveBox" class="note-box" style="display:none; border-left-color: var(--ok);"></div>
         <div id="goalText" class="goal-text">Sin datos de agent_state.json</div>
         <ul id="subgoalsList" class="clean"></ul>
         <div id="noteBox" class="note-box" style="display:none"></div>
@@ -493,6 +510,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
+        <h2>Misiones / Pistas activas</h2>
+        <ul id="questJournalList" class="clean muted">
+          <li>Sin misiones registradas aún.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>Diario de razonamiento</h2>
+        <div id="thoughtLogBox" class="dlg-log scroller muted">Sin notas de razonamiento aún.</div>
+      </div>
+
+      <div class="card">
         <h2>Historial de Pistas / Diálogos</h2>
         <div id="dialogueLogBox" class="dlg-log scroller muted">Sin diálogos guardados aún.</div>
       </div>
@@ -526,7 +555,43 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     const dialogueBox = document.getElementById("dialogueBox");
     const dialogueLogBox = document.getElementById("dialogueLogBox");
     const worldGraphBox = document.getElementById("worldGraphBox");
+    const directiveBox = document.getElementById("directiveBox");
+    const questJournalList = document.getElementById("questJournalList");
+    const thoughtLogBox = document.getElementById("thoughtLogBox");
+    const questionCard = document.getElementById("questionCard");
+    const questionTurn = document.getElementById("questionTurn");
+    const questionText = document.getElementById("questionText");
+    const questionReason = document.getElementById("questionReason");
+    const answerForm = document.getElementById("answerForm");
+    const answerInput = document.getElementById("answerInput");
+    const answerStatus = document.getElementById("answerStatus");
     const hintForm = document.getElementById("hintForm");
+    let activeQuestionId = null;
+
+    answerForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = answerInput.value.trim();
+      if (!text) return;
+      answerStatus.textContent = "Enviando respuesta...";
+      try {
+        const resp = await fetch("/agent/answer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answer: text, question_id: activeQuestionId }),
+        });
+        const res = await resp.json();
+        if (resp.ok && res.ok) {
+          answerStatus.textContent = "Respuesta enviada.";
+          answerInput.value = "";
+          activeQuestionId = null;
+          poll();
+        } else {
+          answerStatus.textContent = res.detail || "Error al enviar respuesta.";
+        }
+      } catch (err) {
+        answerStatus.textContent = String(err);
+      }
+    });
     const hintInput = document.getElementById("hintInput");
     const hintReset = document.getElementById("hintReset");
     const hintStatus = document.getElementById("hintStatus");
@@ -611,7 +676,46 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function renderAgent(agent) {
       if (!agent) return;
       turnLabel.textContent = `Turno: ${agent.turn_count || 0} | Atasco: ${agent.stuck_counter || 0}`;
+      if (agent.active_directive) {
+        directiveBox.style.display = "block";
+        directiveBox.textContent = `Directiva activa (${agent.directive_turns_left || 0} turnos): ${agent.active_directive}`;
+      } else {
+        directiveBox.style.display = "none";
+      }
       goalText.textContent = agent.current_goal || "Sin objetivo";
+
+      questJournalList.textContent = "";
+      const quests = agent.quest_journal || [];
+      if (quests.length === 0) {
+        const li = document.createElement("li");
+        li.textContent = "Sin misiones registradas aún.";
+        questJournalList.appendChild(li);
+      } else {
+        quests.forEach((q) => {
+          const li = document.createElement("li");
+          li.textContent = q;
+          questJournalList.appendChild(li);
+        });
+      }
+
+      thoughtLogBox.textContent = "";
+      const thoughts = (agent.thought_log || []).slice(-10).reverse();
+      if (thoughts.length === 0) {
+        thoughtLogBox.textContent = "Sin notas de razonamiento aún.";
+      } else {
+        thoughts.forEach((t) => {
+          const box = document.createElement("div");
+          box.className = "dlg-entry";
+          const meta = document.createElement("div");
+          meta.className = "dlg-meta";
+          meta.textContent = `Turno ${t.turn ?? "-"} · ${t.source || "agent"}`;
+          const txt = document.createElement("div");
+          txt.textContent = t.summary || "";
+          box.appendChild(meta);
+          box.appendChild(txt);
+          thoughtLogBox.appendChild(box);
+        });
+      }
 
       subgoalsList.textContent = "";
       (agent.subgoals || []).forEach((sg) => {
@@ -707,8 +811,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    function renderInbox(inbox) {
+      const pq = inbox && inbox.pending_question;
+      if (pq && pq.question) {
+        questionCard.style.display = "block";
+        questionTurn.textContent = `Turno ${pq.turn ?? "-"}`;
+        questionText.textContent = pq.question;
+        questionReason.textContent = pq.reason ? `Motivo: ${pq.reason}` : "";
+        activeQuestionId = pq.id || null;
+      } else {
+        questionCard.style.display = "none";
+        activeQuestionId = null;
+      }
+    }
+
     function renderSnapshot(data) {
       renderAgent(data.agent);
+      renderInbox(data.inbox);
 
       if (!data.ok) {
         connBadge.className = "badge err";

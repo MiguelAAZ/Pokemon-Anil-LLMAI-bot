@@ -149,10 +149,14 @@ class FakeBattleServer:
                 self.phase = "command_menu"
                 self.cursor_index = 0
         elif self.phase == "party_menu":
-            if button == "DOWN":
+            if button == "RIGHT":
                 self.party_cursor += 1
-            elif button == "UP":
+            elif button == "LEFT":
                 self.party_cursor = max(0, self.party_cursor - 1)
+            elif button == "DOWN":
+                self.party_cursor += 2
+            elif button == "UP":
+                self.party_cursor = max(0, self.party_cursor - 2)
             elif button in ("USE", "C"):
                 self.switched_to_slot = self.party_cursor
                 self.phase = "animating"

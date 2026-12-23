@@ -38,6 +38,14 @@ def _pass_mask(grid: MapGrid, x: int, y: int) -> int:
     return grid.passable[row][col]
 
 
+def _terrain_at(grid: MapGrid, x: int, y: int) -> str | None:
+    row = y - grid.origin_y
+    col = x - grid.origin_x
+    if 0 <= row < len(grid.terrain) and 0 <= col < len(grid.terrain[row]):
+        return grid.terrain[row][col]
+    return None
+
+
 def solid_event_tiles(
     grid: MapGrid,
     exclude_event_id: int | None = None,
@@ -75,8 +83,20 @@ def compute_reachable(
             if (mask & bit) == 0:
                 continue
             nx, ny = cx + dx, cy + dy
-            nxt = (nx, ny)
-            if not _in_grid(grid, nx, ny) or nxt in visited or nxt in blocked_tiles:
+            if not _in_grid(grid, nx, ny):
+                continue
+            if _terrain_at(grid, nx, ny) == "Ledge":
+                if (_pass_mask(grid, nx, ny) & bit) == 0:
+                    continue
+                lx, ly = cx + 2 * dx, cy + 2 * dy
+                if not _in_grid(grid, lx, ly):
+                    continue
+                if _pass_mask(grid, lx, ly) == 0:
+                    continue
+                nxt = (lx, ly)
+            else:
+                nxt = (nx, ny)
+            if nxt in visited or nxt in blocked_tiles:
                 continue
             visited.add(nxt)
             queue.append(nxt)
@@ -184,9 +204,19 @@ def find_path(
             if (mask & bit) == 0:
                 continue
             nx, ny = cx + dx, cy + dy
-            nxt = (nx, ny)
             if not _in_grid(grid, nx, ny):
                 continue
+            if _terrain_at(grid, nx, ny) == "Ledge":
+                if (_pass_mask(grid, nx, ny) & bit) == 0:
+                    continue
+                lx, ly = cx + 2 * dx, cy + 2 * dy
+                if not _in_grid(grid, lx, ly):
+                    continue
+                if _pass_mask(grid, lx, ly) == 0:
+                    continue
+                nxt = (lx, ly)
+            else:
+                nxt = (nx, ny)
             if nxt in blocked_tiles:
                 continue
 
@@ -195,7 +225,7 @@ def find_path(
                 best_g[nxt] = ng
                 came_from[nxt] = (cur, dir_name)
                 counter += 1
-                heapq.heappush(open_heap, (ng + h(nx, ny), ng, counter, nx, ny))
+                heapq.heappush(open_heap, (ng + h(nxt[0], nxt[1]), ng, counter, nxt[0], nxt[1]))
 
     return None
 

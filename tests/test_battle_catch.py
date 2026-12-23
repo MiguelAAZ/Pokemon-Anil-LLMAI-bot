@@ -229,10 +229,14 @@ class FakeCatchBattleServer:
             return
 
         if self.phase == "party_menu":
-            if button == "DOWN":
+            if button == "RIGHT":
                 self.party_cursor = min(5, self.party_cursor + 1)
-            elif button == "UP":
+            elif button == "LEFT":
                 self.party_cursor = max(0, self.party_cursor - 1)
+            elif button == "DOWN":
+                self.party_cursor = min(5, self.party_cursor + 2)
+            elif button == "UP":
+                self.party_cursor = max(0, self.party_cursor - 2)
             elif button in ("USE", "C"):
                 cur_items = self.pockets.get(self.bag_pocket, [])
                 chosen = cur_items[self.bag_cursor]["id"] if self.bag_cursor < len(cur_items) else ""

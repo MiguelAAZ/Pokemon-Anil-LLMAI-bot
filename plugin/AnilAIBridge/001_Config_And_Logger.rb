@@ -5,7 +5,7 @@
 module AnilAIBridge
   HOST     = "127.0.0.1"
   PORT     = (ENV["ANIL_AI_PORT"] || 4567).to_i
-  VERSION  = "0.4.0"
+  VERSION  = "0.5.0"
   LOG_FILE = "anil_ai_bridge.log"
 
   def self.log(msg)

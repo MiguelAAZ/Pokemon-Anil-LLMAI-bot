@@ -43,6 +43,7 @@ class PokemonSummary(BaseModel):
     total_hp: int
     status: str = "NONE"
     fainted: bool = False
+    item: str = ""
     moves: list[MoveSummary] = Field(default_factory=list)
 
 
@@ -67,6 +68,34 @@ class BagMenuState(BaseModel):
     current_item: str | None = None
     ball_pocket: int = 3
     items: list[BagMenuItemSummary] = Field(default_factory=list)
+
+
+class PauseMenuState(BaseModel):
+    cursor_index: int = 0
+    commands: list[str] = Field(default_factory=list)
+
+
+class PartyMenuState(BaseModel):
+    cursor_index: int = 0
+    switching: bool = False
+    party_size: int = 0
+
+
+class ForgetMoveEntry(BaseModel):
+    slot: int
+    id: str
+    name: str
+    type: str = "NORMAL"
+    category: str = "physical"
+    power: int = 0
+    pp: int = 0
+
+
+class ForgetMoveState(BaseModel):
+    pokemon_name: str = ""
+    cursor_index: int = 0
+    current_moves: list[ForgetMoveEntry] = Field(default_factory=list)
+    new_move: ForgetMoveEntry | None = None
 
 
 class BattleMoveSummary(BaseModel):
@@ -185,6 +214,9 @@ class GameState(BaseModel):
     battle: BattleState | None = None
     mart: MartState | None = None
     bag_menu: BagMenuState | None = None
+    pause_menu: PauseMenuState | None = None
+    party_menu: PartyMenuState | None = None
+    forget_move: ForgetMoveState | None = None
 
 
 class MapGrid(BaseModel):
@@ -291,3 +323,22 @@ class BattleThrowBallRequest(BaseModel):
 class BattleUseItemRequest(BaseModel):
     item_id: str = Field(min_length=1)
     party_slot: int = Field(default=0, ge=0, le=5)
+
+
+class AgentAnswerRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=400)
+    question_id: str | None = None
+
+
+class SwapPartyLeadRequest(BaseModel):
+    party_slot: int = Field(ge=1, le=5)
+
+
+class UseBagItemRequest(BaseModel):
+    item_id: str = Field(min_length=1)
+    party_slot: int | None = Field(default=None, ge=0, le=5)
+    action: Literal["use", "give"] = "use"
+
+
+class ChooseMoveToForgetRequest(BaseModel):
+    slot: int = Field(ge=-1, le=3)

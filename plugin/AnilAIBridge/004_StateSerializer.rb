@@ -30,6 +30,15 @@ module AnilAIBridge
       when "bag_menu"
         return "battle" if ($game_temp&.in_battle) || ($scene && $scene.class.name.include?("Battle"))
         return "bag"
+      when "pause_menu"
+        return "pause_menu"
+      when "party_menu"
+        return "battle" if ($game_temp&.in_battle) || ($scene && $scene.class.name.include?("Battle"))
+        return "party_menu"
+      when "forget_move"
+        return "forget_move"
+      when "pokedex_entry", "evolution"
+        return "item_popup"
       end
     end
     return "choice" if @active_choices
@@ -64,6 +73,7 @@ module AnilAIBridge
         "total_hp" => pkmn.totalhp.to_i,
         "status"   => pkmn.status.to_s,
         "fainted"  => (pkmn.fainted? rescue (pkmn.hp.to_i <= 0)),
+        "item"     => (pkmn.item_id.to_s rescue ""),
         "moves"    => moves
       }
     end.compact
@@ -193,6 +203,9 @@ module AnilAIBridge
     end
     mart_info = respond_to?(:serialize_mart) ? serialize_mart : nil
     bag_menu_info = respond_to?(:serialize_bag_menu) ? serialize_bag_menu : nil
+    pause_menu_info = respond_to?(:serialize_pause_menu) ? serialize_pause_menu : nil
+    party_menu_info = respond_to?(:serialize_party_menu) ? serialize_party_menu : nil
+    forget_move_info = respond_to?(:serialize_forget_move) ? serialize_forget_move : nil
     {
       "bridge_version" => VERSION,
       "frame"          => (Graphics.respond_to?(:frame_count) ? Graphics.frame_count.to_i : 0),
@@ -210,7 +223,10 @@ module AnilAIBridge
       "nearby_events"  => serialize_nearby_events(12),
       "battle"         => battle_info,
       "mart"           => mart_info,
-      "bag_menu"       => bag_menu_info
+      "bag_menu"       => bag_menu_info,
+      "pause_menu"     => pause_menu_info,
+      "party_menu"     => party_menu_info,
+      "forget_move"    => forget_move_info
     }
   end
 

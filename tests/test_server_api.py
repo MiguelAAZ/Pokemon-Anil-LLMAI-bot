@@ -134,7 +134,7 @@ def test_dashboard_html_and_snapshot(tmp_path: Path) -> None:
         assert r_hint.json()["user_hint"] == "Ve hacia el Bosque Verde"
 
         r_snap2 = http.get("/dashboard/snapshot", params={"radius": 10})
-        assert r_snap2.json()["agent"]["user_hint"] == "Ve hacia el Bosque Verde"
+        assert r_snap2.json()["inbox"]["pending_hints_count"] == 1
     finally:
         bridge.close()
         srv.stop()

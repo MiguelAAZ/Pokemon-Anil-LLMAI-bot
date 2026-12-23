@@ -9,6 +9,7 @@ from anil_bot.knowledge.type_chart import TypeChart
 from anil_bot.models import ButtonName, DirectionName
 from anil_bot.skills.basic import BasicSkills
 from anil_bot.skills.battle import BattleSkills
+from anil_bot.skills.menu import MenuSkills
 
 
 def create_mcp_server():
@@ -26,6 +27,7 @@ def create_mcp_server():
     chart = TypeChart()
     basic = BasicSkills(bridge)
     battle = BattleSkills(bridge, type_chart=chart)
+    menu = MenuSkills(bridge)
     guides = GuideSearch()
 
     mcp = FastMCP("pokemon-anil-ai")
@@ -132,6 +134,26 @@ def create_mcp_server():
     def battle_use_item(item_id: str, party_slot: int = 0) -> dict[str, Any]:
         """Use a bag medicine/item in battle (optionally selecting party_slot)."""
         return battle.battle_use_item(item_id, party_slot=party_slot).model_dump()
+
+    @mcp.tool()
+    def swap_party_lead(party_slot: int) -> dict[str, Any]:
+        """Out of battle, swap party_slot (1..5) into the lead position (slot 0)."""
+        return menu.swap_party_lead(party_slot).model_dump()
+
+    @mcp.tool()
+    def use_bag_item(item_id: str, party_slot: int | None = None, action: str = "use") -> dict[str, Any]:
+        """Out of battle, use a bag item or give a held item ('use' or 'give')."""
+        return menu.use_bag_item_out_of_battle(item_id, party_slot=party_slot, action=action).model_dump()
+
+    @mcp.tool()
+    def save_game() -> dict[str, Any]:
+        """Out of battle, save the game via Pause -> Guardar."""
+        return menu.save_game().model_dump()
+
+    @mcp.tool()
+    def choose_move_to_forget(slot: int) -> dict[str, Any]:
+        """When forgetting a move (0..3 to replace, or -1 to keep existing moves)."""
+        return menu.choose_move_to_forget(slot).model_dump()
 
     @mcp.tool()
     def search_guide(query: str, limit: int = 5) -> dict[str, Any]:

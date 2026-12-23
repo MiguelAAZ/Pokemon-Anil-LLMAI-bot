@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
-from anil_bot.agent.memory import AgentMemory
+from anil_bot.agent.memory import AgentInbox, AgentMemory
 from anil_bot.bridge_client import BridgeClient
 from anil_bot.knowledge.guide_index import GuideSearch
 from anil_bot.knowledge.type_chart import TypeChart
@@ -11,6 +12,7 @@ from anil_bot.models import GameState
 from anil_bot.pathfinding import compute_reachable, find_path_adjacent, render_ascii_map
 from anil_bot.skills.basic import BasicSkills
 from anil_bot.skills.battle import BattleSkills
+from anil_bot.skills.menu import MenuSkills
 
 READ_ONLY_TOOLS = {
     "get_state",
@@ -295,6 +297,74 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "name": "swap_party_lead",
+        "description": "Out of battle, open Pause -> Pokémon and swap the Pokémon at party_slot (1..5) into slot 0 (lead).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "party_slot": {"type": "integer", "description": "1-based slot (1..5) to promote to lead."}
+            },
+            "required": ["party_slot"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "use_bag_item",
+        "description": "Out of battle, open Pause -> Mochila and use a medicine/TM/key item or give a held item to a Pokémon.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_id": {"type": "string", "description": "Item ID or name from bag."},
+                "party_slot": {"type": "integer", "description": "Optional 0-based party slot target."},
+                "action": {"type": "string", "enum": ["use", "give"], "description": "'use' (default) or 'give' (equip held item)."},
+            },
+            "required": ["item_id"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "save_game",
+        "description": "Out of battle, open Pause -> Guardar and save the game.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "choose_move_to_forget",
+        "description": "When mode == 'forget_move', choose move slot 0..3 to forget for the new move, or -1 to keep existing moves.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "integer", "description": "0..3 to replace that move, or -1 to cancel learning."}
+            },
+            "required": ["slot"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "complete_directive",
+        "description": "Mark the user's active_directive as completed once you have carried it out.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "Short confirmation of what was done."}
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "ask_user",
+        "description": "Optionally ask the human user a question via the Dashboard and pause until they answer. Use honestly when genuinely blocked or needing clarification.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Clear, concise question in Spanish."},
+                "reason": {"type": "string", "description": "Brief explanation of why you are asking."},
+            },
+            "required": ["question"],
+        },
+    },
 ]
 
 
@@ -308,13 +378,18 @@ class AgentToolbox:
         guide_search: GuideSearch | None = None,
         type_chart: TypeChart | None = None,
         poll_interval: float = 0.04,
+        inbox: AgentInbox | None = None,
+        ask_user_timeout: float = 120.0,
     ) -> None:
         self.bridge = client
         self.memory = memory
         self.chart = type_chart or TypeChart()
         self.basic = BasicSkills(client, poll_interval=poll_interval)
         self.battle = BattleSkills(client, type_chart=self.chart, poll_interval=poll_interval)
+        self.menu = MenuSkills(client, poll_interval=poll_interval)
         self.guides = guide_search if guide_search is not None else GuideSearch()
+        self.inbox = inbox
+        self.ask_user_timeout = ask_user_timeout
         self.last_captured_dialogue: list[str] = []
 
     def get_enriched_state(self) -> GameState:
@@ -357,8 +432,14 @@ class AgentToolbox:
                     "lvl": p.level,
                     "hp": f"{p.hp}/{p.total_hp}",
                     "status": p.status,
+                    "item": p.item,
                 }
                 for p in state.party
+            ]
+        if state.mode == "overworld" and state.bag:
+            payload["bag"] = [
+                {"id": b.id, "name": b.name, "pocket": b.pocket, "qty": b.quantity}
+                for b in state.bag[:20]
             ]
         if state.nearby_events and state.mode == "overworld":
             cur_map = state.player.map_id if state.player else -1
@@ -398,6 +479,12 @@ class AgentToolbox:
             payload["party_species"] = [p.species for p in state.party]
         if state.bag_menu is not None:
             payload["bag_menu"] = state.bag_menu.model_dump()
+        if state.pause_menu is not None:
+            payload["pause_menu"] = state.pause_menu.model_dump()
+        if state.party_menu is not None:
+            payload["party_menu"] = state.party_menu.model_dump()
+        if state.forget_move is not None:
+            payload["forget_move"] = state.forget_move.model_dump()
         if state.mart is not None:
             payload["mart"] = state.mart.model_dump()
         return payload
@@ -567,9 +654,17 @@ class AgentToolbox:
                 from_map_id = pre_state.player.map_id if pre_state.player else (self.memory.last_map_id or -1)
                 from_map_name = pre_state.player.map_name if pre_state.player else ""
                 ev_info = next((e for e in pre_state.nearby_events if e.id == ev_id), None)
-                wx = ev_info.x if ev_info else None
-                wy = ev_info.y if ev_info else None
-                wname = ev_info.name if ev_info else ""
+                if ev_info is not None:
+                    wx, wy, wname = ev_info.x, ev_info.y, ev_info.name
+                else:
+                    wg_warp = (
+                        self.memory.world_graph.get(str(from_map_id), {})
+                        .get("warps", {})
+                        .get(str(ev_id), {})
+                    )
+                    wx = wg_warp.get("x")
+                    wy = wg_warp.get("y")
+                    wname = str(wg_warp.get("name", ""))
                 res = self.basic.enter_warp(
                     ev_id,
                     max_steps=int(args.get("max_steps", 40)),
@@ -667,9 +762,55 @@ class AgentToolbox:
                 if "note" in args and args["note"]:
                     self.memory.add_note(str(args["note"]))
                 return {"ok": True, "current_goal": self.memory.current_goal}
+            if name == "swap_party_lead":
+                res = self.menu.swap_party_lead(int(args["party_slot"]))
+                return {"success": res.success, "reason": res.reason, "steps_taken": res.steps_taken, "data": res.data}
+            if name == "use_bag_item":
+                party_slot = int(args["party_slot"]) if args.get("party_slot") is not None else None
+                action = str(args.get("action") or "use")
+                res = self.menu.use_bag_item_out_of_battle(
+                    str(args["item_id"]),
+                    party_slot=party_slot,
+                    action=action,
+                )
+                return {"success": res.success, "reason": res.reason, "steps_taken": res.steps_taken, "data": res.data}
+            if name == "save_game":
+                res = self.menu.save_game()
+                return {"success": res.success, "reason": res.reason, "steps_taken": res.steps_taken}
+            if name == "choose_move_to_forget":
+                res = self.menu.choose_move_to_forget(int(args["slot"]))
+                return {"success": res.success, "reason": res.reason, "steps_taken": res.steps_taken, "data": res.data}
+            if name == "complete_directive":
+                summary = str(args.get("summary") or "Directiva completada")
+                self.memory.clear_directive()
+                self.memory.add_thought("tactical", f"Directiva completada: {summary}")
+                return {"ok": True, "summary": summary}
+            if name == "ask_user":
+                return self._handle_ask_user(
+                    str(args["question"]),
+                    str(args.get("reason") or ""),
+                )
             return {"error": f"Unknown tool: {name}"}
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def _handle_ask_user(self, question: str, reason: str) -> dict[str, Any]:
+        if self.inbox is None:
+            return {"answered": False, "reason": "inbox_not_configured"}
+        q = self.inbox.post_question(question, reason, self.memory.turn_count)
+        print(f"\n  [Pregunta al usuario] {question} (motivo: {reason or '-'})")
+        print("  Responde desde el Dashboard (http://127.0.0.1:8000/)...")
+        self.memory.add_thought("ask_user", f"Preguntó: {question}")
+        deadline = time.monotonic() + self.ask_user_timeout
+        while time.monotonic() < deadline:
+            ans = self.inbox.consume_answer(q["id"])
+            if ans is not None:
+                print(f"  [Respuesta del usuario] {ans}")
+                self.memory.set_directive(ans, turns=8, reset_goal=False)
+                self.memory.add_thought("user_answer", f"Respuesta: {ans}")
+                return {"answered": True, "question": question, "answer": ans}
+            time.sleep(min(0.25, max(0.02, self.basic.poll_interval * 5)))
+        return {"answered": False, "reason": "timeout_waiting_for_user", "question": question}
 
     def _maybe_record_sign_landmark(
         self, map_id: int, map_name: str, text: str, x: int, y: int
